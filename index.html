@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Timetable Architect V4.3 (Interactive Deck)</title>
+    <title>Timetable Architect V5.0</title>
     
     <script src="https://cdn.tailwindcss.com"></script>
     <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
@@ -22,121 +22,254 @@
     <div id="root"></div>
 
     <script id="worker-script" type="javascript/worker">
-        self.onmessage = function(e) {
-            const { workload, classes, faculty, constraints, subjectLocks } = e.data;
-            const DAYS = 5; const PERIODS = 5; 
-            const schedule = {}; const teacherBusy = {}; 
-            const stats = { iterations: 0, backtracks: 0, teacherConflicts: 0, roomConflicts: 0, dailyLimit: 0, lockConflicts: 0 };
-            
-            faculty.forEach(f => teacherBusy[f.id] = Array(DAYS).fill(null).map(() => Array(PERIODS + 1).fill(false)));
-            classes.forEach(cls => {
-                schedule[cls.id] = Array(DAYS).fill(null).map(() => Array(PERIODS + 1).fill(null));
-                if (cls.unavailable) cls.unavailable.forEach(s => { const [d, p] = s.split('-').map(Number); if(schedule[cls.id][d]) schedule[cls.id][d][p] = { type: 'BLOCKED' }; });
-            });
+// ===== Timetable solver (runs inside a Web Worker; also testable in Node) =====
+// Most-constrained-first backtracking with forward checking, symmetry breaking,
+// random restarts and a time limit. Returns the best partial result if it can't finish.
+function solveTimetable(input, onProgress) {
+    const { workload = [], classes = [], faculty = [], constraints = {}, subjectLocks = {} } = input;
+    const D = 5, P = 5, SLOTS = D * P;                 // days 0-4, periods 1-5
+    const slotOf = (d, p) => d * P + (p - 1);
+    const dayOf = s => Math.floor(s / P);
+    const periodOf = s => (s % P) + 1;
 
-            // Prepare Tasks (Only those NOT already fixed in main thread)
-            let tasks = [];
-            workload.forEach(w => {
-                // If manual lock exists, pre-fill it
-                if(w.fixedDay !== undefined && w.fixedPeriod !== undefined) {
-                    const d = parseInt(w.fixedDay);
-                    const p = parseInt(w.fixedPeriod);
-                    // Mark busy
-                    if(schedule[w.classId] && schedule[w.classId][d]) {
-                        schedule[w.classId][d][p] = { ...w, isFixed: true };
-                        teacherBusy[w.teacherId][d][p] = true;
-                        if(w.assistantId) teacherBusy[w.assistantId][d][p] = true;
-                    }
-                } else {
-                    tasks.push({ ...w, uniqueId: w.id, isFixed: false });
-                }
-            });
+    const maxDaily = Math.max(1, parseInt(constraints.maxDailyHours) || P);
+    const maxConsec = Math.max(1, parseInt(constraints.maxConsecutive) || P);
+    const allDays = !!constraints.ensureAllDaysEngaged;
+    const spreadPref = constraints.spreadSubjects !== false;
+    const timeLimit = Math.max(1000, (parseFloat(constraints.timeLimitSec) || 20) * 1000);
+    const deadline = Date.now() + timeLimit;
 
-            const teacherLoad = {};
-            workload.forEach(w => teacherLoad[w.teacherId] = (teacherLoad[w.teacherId] || 0) + 1);
-            tasks.sort((a, b) => {
-                const isALocked = subjectLocks[`${a.classId}-Any-Any`] === a.subjectId; 
-                const isBLocked = subjectLocks[`${b.classId}-Any-Any`] === b.subjectId;
-                if (isALocked !== isBLocked) return isALocked ? -1 : 1;
-                return (teacherLoad[b.teacherId]||0) - (teacherLoad[a.teacherId]||0);
-            });
+    const warnings = [];
+    const facultyName = id => (faculty.find(f => f.id === id) || {}).name || `Teacher ${id}`;
+    const classIds = new Set(classes.map(c => c.id));
 
-            const ALL_SLOTS = [];
-            for(let d=0; d<DAYS; d++) for(let p=1; p<=PERIODS; p++) ALL_SLOTS.push({d, p});
+    // ---- Static data ----
+    const blocked = {};
+    classes.forEach(c => {
+        blocked[c.id] = new Array(SLOTS).fill(false);
+        (c.unavailable || []).forEach(k => {
+            const [d, p] = String(k).split('-').map(Number);
+            if (d >= 0 && d < D && p >= 1 && p <= P) blocked[c.id][slotOf(d, p)] = true;
+        });
+    });
+    const lockAt = (classId, s) => subjectLocks[`${classId}-${dayOf(s)}-${periodOf(s)}`];
 
-            const isValid = (task, day, period) => {
-                if (schedule[task.classId][day][period] !== null) { stats.roomConflicts++; return false; }
-                if (teacherBusy[task.teacherId][day][period]) { stats.teacherConflicts++; return false; }
-                if (task.assistantId && teacherBusy[task.assistantId][day][period]) { stats.teacherConflicts++; return false; }
-                
-                const lockKey = `${task.classId}-${day}-${period}`;
-                const lockedSubjectId = subjectLocks[lockKey];
-                if (lockedSubjectId && lockedSubjectId !== task.subjectId) { stats.lockConflicts++; return false; }
-                
-                let dailyCount = 0;
-                for(let p=1; p<=PERIODS; p++) if(teacherBusy[task.teacherId][day][p]) dailyCount++;
-                if (dailyCount >= constraints.maxDailyHours) { stats.dailyLimit++; return false; }
-                
-                return true;
-            };
+    // ---- Mutable state ----
+    const classBusy = {}; classes.forEach(c => classBusy[c.id] = new Array(SLOTS).fill(false));
+    const teacherBusy = {};
+    const tBusy = id => teacherBusy[id] || (teacherBusy[id] = new Array(SLOTS).fill(false));
+    const teacherLoad = {}, teacherLeft = {};
+    const subjDay = {};                                // `${class}|${subject}` -> per-day count
+    const sdKey = (c, s) => `${c}|${s}`;
+    const sd = (c, s) => subjDay[sdKey(c, s)] || (subjDay[sdKey(c, s)] = new Array(D).fill(0));
+    const subjTotal = {};
 
-            let lastUpdate = Date.now();
-            const startTime = Date.now();
+    const cards = workload.filter(w => {
+        if (!classIds.has(w.classId)) { warnings.push(`Skipped a card for a deleted class.`); return false; }
+        if (!w.teacherId) { warnings.push(`Skipped a card with no teacher.`); return false; }
+        return true;
+    });
+    cards.forEach(w => {
+        [w.teacherId, w.assistantId].filter(Boolean).forEach(t => { tBusy(t); teacherLoad[t] = (teacherLoad[t] || 0) + 1; });
+        subjTotal[sdKey(w.classId, w.subjectId)] = (subjTotal[sdKey(w.classId, w.subjectId)] || 0) + 1;
+    });
+    Object.keys(teacherLoad).forEach(t => {
+        if (teacherLoad[t] > maxDaily * D)
+            warnings.push(`${facultyName(t)} has ${teacherLoad[t]} periods but the daily limit allows at most ${maxDaily * D} a week.`);
+    });
 
-            const solve = (taskIndex) => {
-                stats.iterations++;
-                if ((stats.iterations & 127) === 0) { 
-                    const now = Date.now();
-                    if (now - lastUpdate > 100) {
-                        lastUpdate = now;
-                        self.postMessage({ type: 'progress', current: taskIndex, total: tasks.length, stats, elapsed: ((now - startTime)/1000).toFixed(1) });
-                    }
-                }
+    // ---- Manual locks are placed first and never moved ----
+    const tasksByKey = new Map();
+    cards.forEach(w => {
+        const teachers = [w.teacherId, w.assistantId].filter(Boolean);
+        if (w.fixedDay !== undefined && w.fixedDay !== null && w.fixedPeriod !== undefined && w.fixedPeriod !== null) {
+            const s = slotOf(parseInt(w.fixedDay), parseInt(w.fixedPeriod));
+            if (classBusy[w.classId][s] || teachers.some(t => tBusy(t)[s])) warnings.push(`Two locked cards clash at Day ${dayOf(s) + 1} P${periodOf(s)}.`);
+            classBusy[w.classId][s] = true;
+            teachers.forEach(t => tBusy(t)[s] = true);
+            sd(w.classId, w.subjectId)[dayOf(s)]++;
+            return;
+        }
+        const key = [w.classId, w.subjectId, ...teachers].join('|');
+        let task = tasksByKey.get(key);
+        if (!task) {
+            task = { classId: w.classId, subjectId: w.subjectId, teachers, cardIds: [], stack: [],
+                     priority: subjectLocks[`${w.classId}-Any-Any`] === w.subjectId ? 1 : 0 };
+            tasksByKey.set(key, task);
+        }
+        task.cardIds.push(w.id);
+        teachers.forEach(t => teacherLeft[t] = (teacherLeft[t] || 0) + 1);
+    });
+    const tasks = [...tasksByKey.values()];
+    tasks.forEach(t => { t.remaining = t.cardIds.length; t.load = Math.max(...t.teachers.map(x => teacherLoad[x])); });
+    const totalToPlace = tasks.reduce((n, t) => n + t.cardIds.length, 0);
 
-                if (taskIndex >= tasks.length) return true;
-                const task = tasks[taskIndex];
+    // ---- Slot locks ("this period is for subject X") are filled before the search ----
+    const preAssigned = [];
+    Object.entries(subjectLocks).forEach(([key, subjectId]) => {
+        const [classId, d, p] = key.split('-');
+        if (d === 'Any' || !classBusy[classId]) return;
+        const s = slotOf(parseInt(d), parseInt(p));
+        if (blocked[classId][s] || classBusy[classId][s]) return;
+        const task = tasks.find(t => t.classId === classId && t.subjectId === subjectId && t.remaining > 0
+            && t.teachers.every(x => !tBusy(x)[s]));
+        if (!task) { warnings.push(`A locked slot (Day ${+d + 1} P${p}) could not be filled.`); return; }
+        const cardId = task.cardIds.pop();
+        task.remaining--;
+        classBusy[classId][s] = true;
+        task.teachers.forEach(x => { tBusy(x)[s] = true; teacherLeft[x]--; });
+        sd(classId, subjectId)[parseInt(d)]++;
+        preAssigned.push({ id: cardId, d: parseInt(d), p: parseInt(p) });
+    });
+    const searchTasks = tasks.filter(t => t.remaining > 0);
 
-                const toggle = (d, p, val) => {
-                    schedule[task.classId][d][p] = val ? task : null;
-                    teacherBusy[task.teacherId][d][p] = val;
-                    if(task.assistantId) teacherBusy[task.assistantId][d][p] = val;
-                };
+    // ---- Constraint checks ----
+    const dayCount = (busy, d) => { let n = 0; for (let p = 0; p < P; p++) if (busy[d * P + p]) n++; return n; };
+    const runWith = (busy, s) => {
+        const d0 = dayOf(s) * P; let run = 1;
+        for (let i = s - 1; i >= d0 && busy[i]; i--) run++;
+        for (let i = s + 1; i < d0 + P && busy[i]; i++) run++;
+        return run;
+    };
 
-                const forcedSlots = [];
-                if(Object.keys(subjectLocks).length > 0) {
-                    for(let d=0; d<DAYS; d++) for(let p=1; p<=PERIODS; p++) 
-                        if (subjectLocks[`${task.classId}-${d}-${p}`] === task.subjectId) forcedSlots.push({d, p});
-                }
+    let spread = spreadPref, passDeadline = deadline;
+    const candidates = (task, ordered) => {
+        const from = task.stack.length ? task.stack[task.stack.length - 1] + 1 : 0;   // symmetry breaking
+        const days = sd(task.classId, task.subjectId);
+        const cap = Math.ceil((subjTotal[sdKey(task.classId, task.subjectId)] || 1) / D);
+        const out = [];
+        for (let s = from; s < SLOTS; s++) {
+            if (blocked[task.classId][s] || classBusy[task.classId][s]) continue;
+            const lk = lockAt(task.classId, s);
+            if (lk && lk !== task.subjectId) continue;
+            const d = dayOf(s);
+            if (spread && days[d] >= cap) continue;
+            let ok = true, fresh = 0;
+            for (const t of task.teachers) {
+                const b = tBusy(t);
+                if (b[s] || dayCount(b, d) >= maxDaily || runWith(b, s) > maxConsec) { ok = false; break; }
+                if (allDays && dayCount(b, d) === 0) fresh++;
+            }
+            if (!ok) continue;
+            out.push(ordered ? { s, score: s - fresh * 6 + days[d] * 4 + Math.random() * 3 } : { s });
+        }
+        if (ordered) out.sort((a, b) => a.score - b.score);
+        return out.map(o => o.s);
+    };
 
-                let slotsToTry = (forcedSlots.length > 0) ? forcedSlots.filter(s => schedule[task.classId][s.d][s.p] === null) : ALL_SLOTS;
-                
-                for (let i = 0; i < slotsToTry.length; i++) {
-                    const {d, p} = slotsToTry[i];
-                    if (isValid(task, d, p)) {
-                        toggle(d, p, true);
-                        if (solve(taskIndex + 1)) return true;
-                        toggle(d, p, false);
-                    } else {
-                        stats.backtracks++;
-                    }
-                }
-                return false;
-            };
+    // "All days engaged": a teacher with at least D periods must still be able to reach every empty day.
+    const allDaysViolated = () => {
+        if (!allDays) return false;
+        for (const t in teacherLeft) {
+            if (teacherLoad[t] < D) continue;
+            const b = tBusy(t); let empty = 0;
+            for (let d = 0; d < D; d++) if (dayCount(b, d) === 0) empty++;
+            if (empty > teacherLeft[t]) return true;
+        }
+        return false;
+    };
 
-            const success = solve(0);
-            
-            const assignments = [];
-            Object.keys(schedule).forEach(clsId => {
-                schedule[clsId].forEach((dayArr, d) => {
-                    dayArr.forEach((slot, p) => {
-                        if(slot && slot.type !== 'BLOCKED' && !slot.isFixed) {
-                            assignments.push({ id: slot.uniqueId, d, p });
-                        }
-                    });
-                });
-            });
+    const place = (task, s, on) => {
+        const d = dayOf(s);
+        classBusy[task.classId][s] = on;
+        task.teachers.forEach(t => { tBusy(t)[s] = on; teacherLeft[t] += on ? -1 : 1; });
+        sd(task.classId, task.subjectId)[d] += on ? 1 : -1;
+        task.remaining += on ? -1 : 1;
+        if (on) task.stack.push(s); else task.stack.pop();
+    };
 
-            self.postMessage({ type: 'done', success, assignments, stats });
+    // ---- Search ----
+    let placed = preAssigned.length, best = { count: -1, assignments: [] }, steps = 0, aborted = false, lastPing = 0;
+    const snapshot = () => {
+        if (placed <= best.count) return;
+        const a = [...preAssigned];
+        tasks.forEach(t => t.stack.forEach((s, i) => a.push({ id: t.cardIds[i], d: dayOf(s), p: periodOf(s) })));
+        best = { count: placed, assignments: a };
+    };
+
+    let stepLimit = 0;
+    const search = () => {
+        steps++;
+        if ((steps & 255) === 0) {
+            const now = Date.now();
+            if (now > deadline || now > passDeadline) aborted = true;
+            if (onProgress && now - lastPing > 150) { lastPing = now; onProgress(best.count < 0 ? 0 : best.count, totalToPlace, steps); }
+        }
+        if (aborted || steps > stepLimit) return false;
+        snapshot();
+        if (allDaysViolated()) return false;
+
+        let pick = null, pickSlack = Infinity, pickCands = null;
+        for (const t of searchTasks) {
+            if (t.remaining === 0) continue;
+            const c = candidates(t, false);
+            const slack = c.length - t.remaining;
+            if (slack < 0) return false;                   // forward check: this task can no longer fit
+            const key = slack * 4 - t.priority * 2 - t.load / 100;
+            if (key < pickSlack) { pick = t; pickSlack = key; }
+        }
+        if (!pick) return true;                            // everything placed
+        pickCands = candidates(pick, true);
+        for (const s of pickCands) {
+            place(pick, s, true); placed++;
+            if (search()) return true;
+            place(pick, s, false); placed--;
+            if (aborted || steps > stepLimit) return false;
+        }
+        return false;
+    };
+
+    // Greedy fill so the partial result is as full as possible when no complete timetable is found.
+    const greedyFill = () => {
+        let progress = true;
+        while (progress) {
+            progress = false;
+            for (const t of searchTasks) {
+                if (!t.remaining) continue;
+                const c = candidates(t, true);
+                if (c.length) { place(t, c[0], true); placed++; progress = true; }
+            }
+        }
+        snapshot();
+    };
+    const reset = () => searchTasks.forEach(t => { while (t.stack.length) { place(t, t.stack[t.stack.length - 1], false); placed--; } });
+
+    // Luby restart sequence 1,1,2,1,1,2,4,...: many short runs, occasionally longer ones.
+    const luby = i => { let k = 1; while ((1 << k) - 1 < i) k++; return (1 << k) - 1 === i ? 1 << (k - 1) : luby(i - (1 << (k - 1)) + 1); };
+    let success = false, attempt = 0;
+    const passes = spreadPref ? [true, false] : [false];
+    outer:
+    for (const passSpread of passes) {
+        spread = passSpread;
+        passDeadline = passSpread && passes.length > 1 ? Date.now() + timeLimit * 0.6 : deadline;
+        for (let run = 1; Date.now() < Math.min(passDeadline, deadline) && !aborted; run++) {
+            attempt++; steps = 0; stepLimit = 1500 * luby(run);
+            for (let i = searchTasks.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [searchTasks[i], searchTasks[j]] = [searchTasks[j], searchTasks[i]]; }
+            if (search()) { success = true; snapshot(); break outer; }
+            reset();
+            if (attempt > 5000) break;
+        }
+        aborted = false;
+    }
+
+    if (!success) { spread = false; reset(); greedyFill(); }
+
+    const unplaced = totalToPlace - Math.max(0, best.count);
+    let reason = null;
+    if (!success) {
+        reason = `Placed ${best.count} of ${totalToPlace} cards; ${unplaced} left in the deck. `
+            + (warnings.length ? warnings.join(' ') + ' ' : '')
+            + 'Try raising the daily or consecutive limit, unblocking slots, or removing clashing locks.';
+    }
+    return { success, assignments: best.assignments, placed: Math.max(0, best.count), total: totalToPlace,
+             warnings, reason, relaxedSpread: success && spreadPref && !spread, attempts: attempt };
+}
+
+
+        self.onmessage = function (e) {
+            const result = solveTimetable(e.data, (current, total, steps) =>
+                self.postMessage({ type: 'progress', current, total, stats: { steps } }));
+            self.postMessage({ type: 'done', ...result });
         };
     </script>
 
@@ -181,7 +314,9 @@
             const [classes, setClasses] = useState([{ id: '1', name: 'Class 10A', short: '10A', unavailable: [] }]);
             const [subjects, setSubjects] = useState([{ id: '1', name: 'Math', code: 'MAT' }]);
             const [workload, setWorkload] = useState([]); 
-            const [constraints, setConstraints] = useState({ maxConsecutive: 2, maxDailyHours: 4, ensureAllDaysEngaged: true });
+            const DEFAULT_CONSTRAINTS = { maxConsecutive: 2, maxDailyHours: 4, ensureAllDaysEngaged: true, spreadSubjects: true, timeLimitSec: 20 };
+            const [constraints, setConstraints] = useState(DEFAULT_CONSTRAINTS);
+            const [lastRun, setLastRun] = useState(null);
 
             useEffect(() => {
                 const saved = localStorage.getItem('tt_v9');
@@ -193,6 +328,7 @@
                         if(p.subjects) setSubjects(p.subjects);
                         if(p.workload) setWorkload(p.workload);
                         if(p.locks) setSubjectLocks(p.locks);
+                        if(p.constraints) setConstraints({ ...DEFAULT_CONSTRAINTS, ...p.constraints });
                     } catch(e) {}
                 }
                 if(window.lucide) window.lucide.createIcons();
@@ -200,11 +336,11 @@
 
             useEffect(() => {
                 const t = setTimeout(() => {
-                    localStorage.setItem('tt_v9', JSON.stringify({ faculty, classes, subjects, workload, locks: subjectLocks }));
+                    localStorage.setItem('tt_v9', JSON.stringify({ faculty, classes, subjects, workload, locks: subjectLocks, constraints }));
                     setSaveStatus('Saved'); setTimeout(() => setSaveStatus(''), 2000);
                 }, 1000);
                 return () => clearTimeout(t);
-            }, [faculty, classes, subjects, workload, subjectLocks]);
+            }, [faculty, classes, subjects, workload, subjectLocks, constraints]);
 
             useEffect(() => { if(window.lucide) window.lucide.createIcons(); });
 
@@ -213,13 +349,15 @@
                 const roomMap = {};
                 const teacherMap = {};
                 workload.forEach(w => {
-                    if (w.fixedDay !== undefined && w.fixedPeriod !== undefined) {
+                    if (w.isManualLock && w.fixedDay !== undefined && w.fixedPeriod !== undefined) {
                         const rKey = `${w.classId}-${w.fixedDay}-${w.fixedPeriod}`;
-                        const tKey = `${w.teacherId}-${w.fixedDay}-${w.fixedPeriod}`;
-                        const tName = faculty.find(f=>f.id===w.teacherId)?.name;
                         const cName = classes.find(c=>c.id===w.classId)?.name;
                         if (roomMap[rKey]) errors.push(`Double Booking: ${cName} at Day ${parseInt(w.fixedDay)+1} P${w.fixedPeriod}`); else roomMap[rKey] = true;
-                        if (teacherMap[tKey]) errors.push(`Conflict: ${tName} at Day ${parseInt(w.fixedDay)+1} P${w.fixedPeriod}`); else teacherMap[tKey] = true;
+                        [w.teacherId, w.assistantId].filter(Boolean).forEach(tid => {
+                            const tKey = `${tid}-${w.fixedDay}-${w.fixedPeriod}`;
+                            const tName = faculty.find(f=>f.id===tid)?.name;
+                            if (teacherMap[tKey]) errors.push(`Conflict: ${tName} at Day ${parseInt(w.fixedDay)+1} P${w.fixedPeriod}`); else teacherMap[tKey] = true;
+                        });
                     }
                 });
                 return errors;
@@ -240,7 +378,8 @@
             };
 
             const handleGenerate = () => {
-                if (checkPreConditions().length > 0) return alert("Please fix manual conflicts first.");
+                const conflicts = checkPreConditions();
+                if (conflicts.length > 0) return alert("Please fix these locked-card conflicts first:\n" + [...new Set(conflicts)].join("\n"));
                 setIsGenerating(true);
                 setGenerationError(null);
                 setActiveTab('results');
@@ -251,17 +390,24 @@
                 workerRef.current = worker;
 
                 worker.onmessage = (e) => {
-                    const { type, stats, assignments, success } = e.data;
+                    const { type, assignments, success } = e.data;
                     if (type === 'progress') {
                         setProgress(e.data);
                     } else if (type === 'done') {
                         applyAutoAssignments(assignments);
                         setIsGenerating(false);
                         worker.terminate();
-                        if(!success) alert("Finished with partial results.");
+                        setLastRun(e.data);
+                        setGenerationError(success ? null : e.data.reason);
                     }
                 };
-                worker.postMessage({ workload, classes, faculty, constraints, subjectLocks });
+                worker.onerror = (err) => {
+                    setIsGenerating(false);
+                    setGenerationError("The solver crashed: " + (err.message || "unknown error"));
+                };
+                // Only cards you placed by hand stay put; every other card is re-planned.
+                const solverWorkload = workload.map(w => w.isManualLock ? w : { ...w, fixedDay: undefined, fixedPeriod: undefined });
+                worker.postMessage({ workload: solverWorkload, classes, faculty, constraints, subjectLocks });
             };
 
             const handleStop = () => {
@@ -291,7 +437,7 @@
                             <button onClick={handleStop} className="text-xs bg-red-100 text-red-600 px-3 py-1 rounded border border-red-200 hover:bg-red-200 font-bold">STOP</button>
                         </div>
                         <div className="w-full bg-gray-200 rounded-full h-4 mb-2 overflow-hidden"><div className="bg-blue-600 h-4 rounded-full transition-all duration-300" style={{ width: `${(progress.current / (progress.total || 1)) * 100}%` }}></div></div>
-                        <div className="text-xs text-center mt-2 text-gray-500">Wait for it to finish or click Stop to keep current.</div>
+                        <div className="text-xs text-center mt-2 text-gray-500">Best so far: {progress.current} of {progress.total} cards placed. Stops by itself after {constraints.timeLimitSec}s, or click Stop.</div>
                     </div>
                 </div>
             );
@@ -365,7 +511,7 @@
                                         const s = subjects.find(x=>x.id==w.subjectId);
                                         const t = faculty.find(x=>x.id==w.teacherId);
                                         return (
-                                            <div key={w.id} className={`p-2 rounded border text-xs flex justify-between items-center ${w.fixedDay ? 'bg-green-50 border-green-200' : 'bg-white'}`}>
+                                            <div key={w.id} className={`p-2 rounded border text-xs flex justify-between items-center ${w.fixedDay !== undefined ? 'bg-green-50 border-green-200' : 'bg-white'}`}>
                                                 <div><div className="font-bold">{s?.code}</div><div>{t?.short}</div></div>
                                                 <button onClick={()=>setWorkload(workload.filter(x=>x.id!==w.id))} className="text-red-400 hover:text-red-600"><Icon name="trash-2" className="w-3 h-3"/></button>
                                             </div>
@@ -374,6 +520,30 @@
                                 </div>
                             </div>
                         </div>
+                    </div>
+                );
+            };
+
+            const ConstraintsTab = () => {
+                const set = (k, v) => setConstraints(c => ({ ...c, [k]: v }));
+                const num = (k, min, max) => (e) => set(k, Math.min(max, Math.max(min, parseInt(e.target.value) || min)));
+                return (
+                    <div className="bg-white p-6 rounded shadow border space-y-5 max-w-xl">
+                        <h2 className="font-bold text-lg">Rules for Auto-Fill</h2>
+                        <div className="grid grid-cols-2 gap-4">
+                            <label className="text-sm">Max periods per teacher per day
+                                <input type="number" min="1" max="5" value={constraints.maxDailyHours} onChange={num('maxDailyHours', 1, 5)} className="border p-2 w-full rounded mt-1"/></label>
+                            <label className="text-sm">Max consecutive periods
+                                <input type="number" min="1" max="5" value={constraints.maxConsecutive} onChange={num('maxConsecutive', 1, 5)} className="border p-2 w-full rounded mt-1"/></label>
+                        </div>
+                        <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1" checked={!!constraints.ensureAllDaysEngaged} onChange={e=>set('ensureAllDaysEngaged', e.target.checked)}/>
+                            <span>Every teacher with 5 or more periods teaches on every day</span></label>
+                        <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1" checked={constraints.spreadSubjects !== false} onChange={e=>set('spreadSubjects', e.target.checked)}/>
+                            <span>Spread each subject evenly across the week (relaxed automatically if impossible)</span></label>
+                        <label className="text-sm block">Time limit (seconds)
+                            <input type="number" min="5" max="300" value={constraints.timeLimitSec} onChange={num('timeLimitSec', 5, 300)} className="border p-2 w-40 rounded mt-1 block"/></label>
+                        <p className="text-xs text-gray-500">Cards you place or move by hand are locked and never moved by Auto-Fill. Everything else is re-planned each time. If a complete timetable can't be found in time, the best partial result is kept and the rest stay in the deck.</p>
+                        <button onClick={()=>setConstraints(DEFAULT_CONSTRAINTS)} className="text-xs border px-3 py-1 rounded hover:bg-slate-50">Reset to defaults</button>
                     </div>
                 );
             };
@@ -503,6 +673,8 @@
                         {selectedSlot && <Modal />}
                         {movingCard && <div className="fixed top-20 left-1/2 -translate-x-1/2 bg-blue-600 text-white px-6 py-2 rounded-full shadow-xl z-50 animate-pulse font-bold flex items-center gap-2"><Icon name="move" className="w-4 h-4"/> Select destination slot... <button onClick={()=>setMovingCard(null)} className="ml-4 text-xs underline">Cancel</button></div>}
                         
+                        {generationError && <div className="bg-amber-50 border-l-4 border-amber-500 text-amber-800 p-3 rounded text-sm">{generationError}</div>}
+                        {!generationError && lastRun?.success && <div className="bg-green-50 border-l-4 border-green-500 text-green-800 p-3 rounded text-sm">All {lastRun.total} cards placed{lastRun.relaxedSpread ? ' (some subjects appear more than once on a day — no evenly spread timetable exists with these settings)' : ''}.</div>}
                         <div className="flex justify-end sticky top-16 z-20"><button onClick={handleGenerate} className="bg-blue-600 text-white px-4 py-2 rounded shadow flex gap-2 items-center hover:bg-blue-700"><Icon name="play" className="w-4 h-4"/> Auto-Fill</button></div>
                         
                         {classes.map(cls => {
@@ -551,7 +723,7 @@
             return (
                 <div className="min-h-screen pb-20">
                     <div className="bg-white border-b sticky top-0 z-10 px-4 h-16 flex items-center justify-between shadow-sm">
-                        <h1 className="font-bold text-xl flex items-center gap-2"><Icon name="calendar" /> Timetable Architect V4.3</h1>
+                        <h1 className="font-bold text-xl flex items-center gap-2"><Icon name="calendar" /> Timetable Architect V5.0</h1>
                         <div className="flex gap-4 items-center">
                             <span className={`text-xs font-bold text-green-600 transition-opacity ${saveStatus?'opacity-100':'opacity-0'}`}>Saved</span>
                             <div className="relative overflow-hidden"><button className="text-xs bg-slate-100 px-3 py-1 rounded hover:bg-slate-200 border flex gap-1 items-center"><Icon name="upload" className="w-3 h-3"/> Import XML</button><input type="file" ref={fileInputRef} onChange={handleFileUpload} className="absolute inset-0 opacity-0 cursor-pointer" accept=".xml"/></div>
@@ -559,7 +731,7 @@
                     </div>
                     {isGenerating && <LoadingOverlay />}
                     <div className="px-4 mt-2 overflow-x-auto"><div className="flex space-x-1 border-b">{['faculty','entities','workload','constraints','results'].map(t=><button key={t} onClick={()=>setActiveTab(t)} className={`px-4 py-2 capitalize border-b-2 ${activeTab===t?'border-blue-600 text-blue-600':'border-transparent text-gray-500'}`}>{t}</button>)}</div></div>
-                    <div className="max-w-6xl mx-auto p-4">{activeTab==='faculty'&&<FacultyTab/>}{activeTab==='entities'&&<EntitiesTab/>}{activeTab==='workload'&&<WorkloadTab/>}{activeTab==='constraints'&&<ConstraintsTab/>}{activeTab==='results'&&<ResultsTab/>}</div>
+                    <div className="max-w-6xl mx-auto p-4">{activeTab==='faculty'&&<FacultyTab/>}{activeTab==='entities'&&<EntitiesTab/>}{activeTab==='workload'&&<WorkloadTab/>}{activeTab==='constraints'&&ConstraintsTab()}{activeTab==='results'&&<ResultsTab/>}</div>
                 </div>
             );
         };
