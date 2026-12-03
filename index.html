@@ -605,6 +605,7 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
             document.body.appendChild(a); a.click(); a.remove();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
         };
+        const initials = (name) => (name || '').trim().split(/s+/).map(w => w[0] || '').join('').slice(0, 4).toUpperCase();
         const fileStamp = () => new Date().toISOString().slice(0, 10);
 
         const TimetableApp = () => {
@@ -627,6 +628,15 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
             const DEFAULT_CONSTRAINTS = { maxConsecutive: 2, maxDailyHours: 4, ensureAllDaysEngaged: true, spreadSubjects: true, timeLimitSec: 20 };
             const [constraints, setConstraints] = useState(DEFAULT_CONSTRAINTS);
             const [lastRun, setLastRun] = useState(null);
+            // Tab state lives here (not inside the tabs) so typing is never lost when the app re-renders.
+            const [facForm, setFacForm] = useState({ name: '', short: '' });
+            const [classForm, setClassForm] = useState({ name: '', short: '' });
+            const [subForm, setSubForm] = useState({ name: '', code: '' });
+            const [wlClass, setWlClass] = useState('');
+            const [wlForm, setWlForm] = useState({ subId: '', teachId: '', assistId: '', count: 1 });
+            const [edit, setEdit] = useState(null);              // { kind, id, draft } for the row being edited
+            const [selectedSlot, setSelectedSlot] = useState(null);
+            const [showAllIssues, setShowAllIssues] = useState(false);
 
             useEffect(() => {
                 const saved = localStorage.getItem('tt_v9');
@@ -799,34 +809,79 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
                 );
             };
 
+            // ---- Editing helpers (shared by the Faculty, Entities and Workload tabs) ----
+            const isEditing = (kind, id) => edit && edit.kind === kind && edit.id === id;
+            const startEdit = (kind, id, draft) => setEdit({ kind, id, draft });
+            const setDraft = (k, v) => setEdit(e => ({ ...e, draft: { ...e.draft, [k]: v } }));
+            const cancelEdit = () => setEdit(null);
+            const editKeys = (save) => (e) => { if (e.key === 'Enter') save(); if (e.key === 'Escape') cancelEdit(); };
+            const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+            const EditButtons = ({ onSave }) => (
+                <div className="flex gap-2">
+                    <button onClick={onSave} className="bg-blue-600 text-white px-3 py-1 rounded text-xs font-bold">Save</button>
+                    <button onClick={cancelEdit} className="border px-3 py-1 rounded text-xs">Cancel</button>
+                </div>
+            );
+            const RowActions = ({ onEdit, onDelete }) => (
+                <div className="flex gap-3 items-center self-start">
+                    <button onClick={onEdit} title="Edit" className="text-slate-400 hover:text-blue-600"><Icon name="pencil" className="w-4 h-4"/></button>
+                    <button onClick={onDelete} title="Delete" className="text-red-400 hover:text-red-600"><Icon name="trash-2" className="w-4 h-4"/></button>
+                </div>
+            );
+
             const FacultyTab = () => {
-                const [form, setForm] = useState({ name: '', short: '' });
+                const form = facForm, setForm = setFacForm;
                 const handleSubmit = () => {
-                    if(!form.name) return;
-                    setFaculty([...faculty, { id: Date.now().toString(), ...form, color: '#f3f4f6' }]);
+                    if(!form.name.trim()) return alert("Enter the teacher's name.");
+                    setFaculty([...faculty, { id: Date.now().toString(), name: form.name.trim(), short: form.short.trim() || initials(form.name), color: '#f3f4f6', unavailable: [] }]);
                     setForm({ name: '', short: '' });
+                };
+                const saveTeacher = () => {
+                    const d = edit.draft;
+                    if (!d.name.trim()) return alert("The name can't be empty.");
+                    setFaculty(faculty.map(f => f.id === edit.id ? { ...f, name: d.name.trim(), short: d.short.trim() || initials(d.name) } : f));
+                    setEdit(null);
+                };
+                const deleteTeacher = (f) => {
+                    const main = workload.filter(w => w.teacherId === f.id).length;
+                    const assist = workload.filter(w => w.assistantId === f.id).length;
+                    const msg = main || assist
+                        ? `Delete ${f.name}?\n\n` + (main ? `• ${plural(main, 'card')} where they are the teacher will be deleted.\n` : '') + (assist ? `• They will be removed as assistant from ${plural(assist, 'card')}.\n` : '')
+                        : `Delete ${f.name}?`;
+                    if (!confirm(msg)) return;
+                    if (availFor === f.id) setAvailFor(null);
+                    if (isEditing('teacher', f.id)) setEdit(null);
+                    setFaculty(faculty.filter(x => x.id !== f.id));
+                    setWorkload(workload.filter(w => w.teacherId !== f.id).map(w => w.assistantId === f.id ? { ...w, assistantId: null } : w));
                 };
                 return (
                     <div className="space-y-6">
-                        <div className="bg-white p-6 rounded shadow border flex gap-2">
-                            <input className="border p-2 rounded flex-1" placeholder="Name" value={form.name} onChange={e=>setForm({...form, name:e.target.value})} />
-                            <input className="border p-2 rounded w-32" placeholder="Abbr" value={form.short} onChange={e=>setForm({...form, short:e.target.value})} />
+                        <div className="bg-white p-6 rounded shadow border flex flex-wrap gap-2">
+                            <input className="border p-2 rounded flex-1 min-w-0" placeholder="Name" value={form.name} onChange={e=>setForm({...form, name:e.target.value})} onKeyDown={e=>{ if (e.key === 'Enter') handleSubmit(); }} />
+                            <input className="border p-2 rounded w-28" placeholder="Abbr" value={form.short} onChange={e=>setForm({...form, short:e.target.value})} onKeyDown={e=>{ if (e.key === 'Enter') handleSubmit(); }} />
                             <button onClick={handleSubmit} className="bg-blue-600 text-white px-4 rounded">Add</button>
                         </div>
                         <AvailabilityEditor />
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                             {faculty.map(f => {
                                 const offCount = (f.unavailable || []).length;
+                                if (isEditing('teacher', f.id)) return (
+                                    <div key={f.id} className="p-4 rounded shadow border bg-white ring-2 ring-blue-500 space-y-2">
+                                        <input autoFocus className="border p-2 rounded w-full" placeholder="Name" value={edit.draft.name} onChange={e=>setDraft('name', e.target.value)} onKeyDown={editKeys(saveTeacher)} />
+                                        <input className="border p-2 rounded w-full" placeholder="Abbr" value={edit.draft.short} onChange={e=>setDraft('short', e.target.value)} onKeyDown={editKeys(saveTeacher)} />
+                                        <EditButtons onSave={saveTeacher} />
+                                    </div>
+                                );
                                 return (
-                                    <div key={f.id} className={`p-4 rounded shadow border bg-white flex justify-between ${availFor === f.id ? 'ring-2 ring-blue-500' : ''}`}>
-                                        <div>
-                                            <div className="font-bold">{f.name}</div>
+                                    <div key={f.id} className={`p-4 rounded shadow border bg-white flex justify-between gap-2 ${availFor === f.id ? 'ring-2 ring-blue-500' : ''}`}>
+                                        <div className="min-w-0">
+                                            <div className="font-bold">{f.name} <span className="text-xs font-normal text-gray-400">{f.short}</span></div>
                                             <div className="text-xs text-gray-500">Load: {getFacultyLoad(f.id)}</div>
                                             <button onClick={()=>setAvailFor(availFor === f.id ? null : f.id)} className="mt-2 text-xs text-blue-600 hover:underline flex items-center gap-1">
                                                 <Icon name="clock" className="w-3 h-3"/> {offCount ? `Unavailable: ${offCount} period${offCount > 1 ? 's' : ''}` : 'Set unavailable times'}
                                             </button>
                                         </div>
-                                        <button onClick={()=>{ if (availFor === f.id) setAvailFor(null); setFaculty(faculty.filter(x=>x.id!==f.id)); }} className="text-red-500 self-start"><Icon name="trash-2" className="w-4 h-4"/></button>
+                                        <RowActions onEdit={()=>startEdit('teacher', f.id, { name: f.name || '', short: f.short || '' })} onDelete={()=>deleteTeacher(f)} />
                                     </div>
                                 );
                             })}
@@ -836,64 +891,208 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
             };
 
             const EntitiesTab = () => {
-                const [classForm, setClassForm] = useState({ name: '', short: '' });
-                const [subForm, setSubForm] = useState({ name: '', code: '' });
+                const addClass = () => {
+                    if (!classForm.name.trim()) return alert("Enter the class name.");
+                    setClasses([...classes, { id: Date.now().toString(), name: classForm.name.trim(), short: classForm.short.trim() || classForm.name.trim(), unavailable: [] }]);
+                    setClassForm({ name: '', short: '' });
+                };
+                const addSubject = () => {
+                    if (!subForm.name.trim()) return alert("Enter the subject name.");
+                    setSubjects([...subjects, { id: Date.now().toString(), name: subForm.name.trim(), code: subForm.code.trim() || subForm.name.trim().slice(0, 5).toUpperCase() }]);
+                    setSubForm({ name: '', code: '' });
+                };
+                const saveClass = () => {
+                    const d = edit.draft;
+                    if (!d.name.trim()) return alert("The name can't be empty.");
+                    setClasses(classes.map(c => c.id === edit.id ? { ...c, name: d.name.trim(), short: d.short.trim() || d.name.trim() } : c));
+                    setEdit(null);
+                };
+                const saveSubject = () => {
+                    const d = edit.draft;
+                    if (!d.name.trim()) return alert("The name can't be empty.");
+                    setSubjects(subjects.map(s => s.id === edit.id ? { ...s, name: d.name.trim(), code: d.code.trim() || d.name.trim().slice(0, 5).toUpperCase() } : s));
+                    setEdit(null);
+                };
+                const deleteClass = (c) => {
+                    const n = workload.filter(w => w.classId === c.id).length;
+                    if (!confirm(n ? `Delete ${c.name} and its ${plural(n, 'card')}?` : `Delete ${c.name}?`)) return;
+                    if (isEditing('class', c.id)) setEdit(null);
+                    setClasses(classes.filter(x => x.id !== c.id));
+                    setWorkload(workload.filter(w => w.classId !== c.id));
+                    setSubjectLocks(Object.fromEntries(Object.entries(subjectLocks).filter(([k]) => !k.startsWith(c.id + '-'))));
+                };
+                const deleteSubject = (s) => {
+                    const n = workload.filter(w => w.subjectId === s.id).length;
+                    if (!confirm(n ? `Delete ${s.name} and its ${plural(n, 'card')} (in every class)?` : `Delete ${s.name}?`)) return;
+                    if (isEditing('subject', s.id)) setEdit(null);
+                    setSubjects(subjects.filter(x => x.id !== s.id));
+                    setWorkload(workload.filter(w => w.subjectId !== s.id));
+                    setSubjectLocks(Object.fromEntries(Object.entries(subjectLocks).filter(([, v]) => v !== s.id)));
+                };
                 return (
                     <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
                         <div className="space-y-4">
-                            <div className="bg-white p-6 rounded shadow border flex gap-2"><input className="border p-2 rounded flex-1" placeholder="Class" value={classForm.name} onChange={e=>setClassForm({...classForm, name:e.target.value})} /><button onClick={()=>{if(classForm.name){setClasses([...classes, {id: Date.now().toString(), ...classForm, unavailable:[]}]); setClassForm({name:'', short:''})}}} className="bg-blue-600 text-white px-3 rounded">+</button></div>
-                            <ul className="divide-y border rounded bg-gray-50">{classes.map(c=>(<li key={c.id} className="p-3 flex justify-between"><span>{c.name}</span><button onClick={()=>setClasses(classes.filter(x=>x.id!==c.id))} className="text-red-500"><Icon name="trash-2" className="w-4 h-4"/></button></li>))}</ul>
+                            <h2 className="font-bold">Classes</h2>
+                            <div className="bg-white p-4 rounded shadow border flex flex-wrap gap-2">
+                                <input className="border p-2 rounded flex-1 min-w-0" placeholder="Class name" value={classForm.name} onChange={e=>setClassForm({...classForm, name:e.target.value})} onKeyDown={e=>{ if (e.key === 'Enter') addClass(); }} />
+                                <input className="border p-2 rounded w-24" placeholder="Short" value={classForm.short} onChange={e=>setClassForm({...classForm, short:e.target.value})} onKeyDown={e=>{ if (e.key === 'Enter') addClass(); }} />
+                                <button onClick={addClass} className="bg-blue-600 text-white px-3 rounded">Add</button>
+                            </div>
+                            <ul className="divide-y border rounded bg-gray-50">{classes.map(c => isEditing('class', c.id) ? (
+                                <li key={c.id} className="p-3 bg-white space-y-2">
+                                    <div className="flex flex-wrap gap-2">
+                                        <input autoFocus className="border p-2 rounded flex-1 min-w-0" placeholder="Class name" value={edit.draft.name} onChange={e=>setDraft('name', e.target.value)} onKeyDown={editKeys(saveClass)} />
+                                        <input className="border p-2 rounded w-24" placeholder="Short" value={edit.draft.short} onChange={e=>setDraft('short', e.target.value)} onKeyDown={editKeys(saveClass)} />
+                                    </div>
+                                    <EditButtons onSave={saveClass} />
+                                </li>
+                            ) : (
+                                <li key={c.id} className="p-3 flex justify-between gap-2">
+                                    <span>{c.name} <span className="text-xs text-gray-400">{c.short !== c.name ? c.short : ''} · {plural(workload.filter(w => w.classId === c.id).length, 'card')}</span></span>
+                                    <RowActions onEdit={()=>startEdit('class', c.id, { name: c.name || '', short: c.short || '' })} onDelete={()=>deleteClass(c)} />
+                                </li>
+                            ))}</ul>
                         </div>
                         <div className="space-y-4">
-                            <div className="bg-white p-6 rounded shadow border flex gap-2"><input className="border p-2 rounded flex-1" placeholder="Subject" value={subForm.name} onChange={e=>setSubForm({...subForm, name:e.target.value})} /><button onClick={()=>{if(subForm.name){setSubjects([...subjects, {id: Date.now().toString(), ...subForm}]); setSubForm({name:'', code:''})}}} className="bg-blue-600 text-white px-3 rounded">+</button></div>
-                            <ul className="divide-y border rounded bg-gray-50">{subjects.map(s=>(<li key={s.id} className="p-3 flex justify-between"><span>{s.name}</span><button onClick={()=>setSubjects(subjects.filter(x=>x.id!==s.id))} className="text-red-500"><Icon name="trash-2" className="w-4 h-4"/></button></li>))}</ul>
+                            <h2 className="font-bold">Subjects</h2>
+                            <div className="bg-white p-4 rounded shadow border flex flex-wrap gap-2">
+                                <input className="border p-2 rounded flex-1 min-w-0" placeholder="Subject name" value={subForm.name} onChange={e=>setSubForm({...subForm, name:e.target.value})} onKeyDown={e=>{ if (e.key === 'Enter') addSubject(); }} />
+                                <input className="border p-2 rounded w-24" placeholder="Code" value={subForm.code} onChange={e=>setSubForm({...subForm, code:e.target.value})} onKeyDown={e=>{ if (e.key === 'Enter') addSubject(); }} />
+                                <button onClick={addSubject} className="bg-blue-600 text-white px-3 rounded">Add</button>
+                            </div>
+                            <ul className="divide-y border rounded bg-gray-50">{subjects.map(s => isEditing('subject', s.id) ? (
+                                <li key={s.id} className="p-3 bg-white space-y-2">
+                                    <div className="flex flex-wrap gap-2">
+                                        <input autoFocus className="border p-2 rounded flex-1 min-w-0" placeholder="Subject name" value={edit.draft.name} onChange={e=>setDraft('name', e.target.value)} onKeyDown={editKeys(saveSubject)} />
+                                        <input className="border p-2 rounded w-24" placeholder="Code" value={edit.draft.code} onChange={e=>setDraft('code', e.target.value)} onKeyDown={editKeys(saveSubject)} />
+                                    </div>
+                                    <EditButtons onSave={saveSubject} />
+                                </li>
+                            ) : (
+                                <li key={s.id} className="p-3 flex justify-between gap-2">
+                                    <span>{s.name} <span className="text-xs text-gray-400">{s.code} · {plural(workload.filter(w => w.subjectId === s.id).length, 'card')}</span></span>
+                                    <RowActions onEdit={()=>startEdit('subject', s.id, { name: s.name || '', code: s.code || '' })} onDelete={()=>deleteSubject(s)} />
+                                </li>
+                            ))}</ul>
                         </div>
                     </div>
                 );
             };
 
             const WorkloadTab = () => {
-                const [selClass, setSelClass] = useState(classes[0]?.id || '');
-                const [form, setForm] = useState({ subId: '', teachId: '', assistId: '', count: 1 });
-                const cw = workload.filter(w => w.classId == selClass);
+                const selClass = classes.some(c => c.id === wlClass) ? wlClass : (classes[0]?.id || '');
+                const form = wlForm, setForm = setWlForm;
+                const isPlaced = w => w.fixedDay !== undefined && w.fixedDay !== null;
+                const groupKey = w => [w.subjectId, w.teacherId, w.assistantId || ''].join('|');
+
+                // Cards are grouped into lessons: same subject + teacher(s) in this class.
+                const groups = [];
+                const byKey = new Map();
+                workload.filter(w => w.classId == selClass).forEach(w => {
+                    const k = groupKey(w);
+                    if (!byKey.has(k)) { const g = { key: k, subjectId: w.subjectId, teacherId: w.teacherId, assistantId: w.assistantId || '', cards: [] }; byKey.set(k, g); groups.push(g); }
+                    byKey.get(k).cards.push(w);
+                });
+                const totalCards = groups.reduce((n, g) => n + g.cards.length, 0);
 
                 const addCards = () => {
                     if(!selClass || !form.subId || !form.teachId) return alert("Choose a class, subject and teacher first.");
                     if(form.assistId && form.assistId === form.teachId) return alert("The assistant must be a different teacher.");
                     const newCards = [];
                     const stamp = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-                    for(let i=0; i<form.count; i++) newCards.push({ id: `${stamp}-${i}`, classId: selClass, subjectId: form.subId, teacherId: form.teachId, assistantId: form.assistId || null, hoursPerWeek: 1 });
+                    const count = Math.max(1, Math.min(25, parseInt(form.count) || 1));
+                    for(let i=0; i<count; i++) newCards.push({ id: `${stamp}-${i}`, classId: selClass, subjectId: form.subId, teacherId: form.teachId, assistantId: form.assistId || null, hoursPerWeek: 1 });
                     setWorkload([...workload, ...newCards]);
                 };
+
+                const saveLesson = (g) => {
+                    const d = edit.draft;
+                    if (!d.subjectId || !d.teacherId) return alert("Choose a subject and a teacher.");
+                    if (d.assistantId && d.assistantId === d.teacherId) return alert("The assistant must be a different teacher.");
+                    const count = Math.max(1, Math.min(25, parseInt(d.count) || 1));
+                    const ids = new Set(g.cards.map(w => w.id));
+                    const changed = d.subjectId !== g.subjectId || d.teacherId !== g.teacherId || (d.assistantId || '') !== g.assistantId;
+                    // Fewer periods: remove unplaced cards first, then placed ones (latest first).
+                    const keep = [...g.cards].sort((a, b) => Number(isPlaced(b)) - Number(isPlaced(a))).slice(0, count);
+                    const keepIds = new Set(keep.map(w => w.id));
+                    let next = workload.filter(w => !ids.has(w.id) || keepIds.has(w.id))
+                        .map(w => ids.has(w.id) && changed ? { ...w, subjectId: d.subjectId, teacherId: d.teacherId, assistantId: d.assistantId || null } : w);
+                    const stamp = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+                    for (let i = g.cards.length; i < count; i++) next.push({ id: `${stamp}-${i}`, classId: selClass, subjectId: d.subjectId, teacherId: d.teacherId, assistantId: d.assistantId || null, hoursPerWeek: 1 });
+                    // Warn if the change creates clashes or rule breaks among placed lessons.
+                    const before = ENGINE.validateTimetable(engineInput(workload)).issues.length;
+                    const afterIssues = ENGINE.validateTimetable(engineInput(next)).issues;
+                    if (afterIssues.length > before && !confirm(`This change causes problems in the timetable:\n\n• ${afterIssues.slice(0, 5).map(i => i.msg).join('\n• ')}\n\nSave anyway? (You can fix them on the Results tab or re-run Auto-Fill.)`)) return;
+                    setWorkload(next);
+                    setEdit(null);
+                };
+                const deleteLesson = (g) => {
+                    const s = subjects.find(x => x.id == g.subjectId);
+                    if (!confirm(`Delete all ${plural(g.cards.length, 'card')} of ${s?.name || 'this lesson'}${g.cards.some(isPlaced) ? ' (including placed ones)' : ''}?`)) return;
+                    const ids = new Set(g.cards.map(w => w.id));
+                    setWorkload(workload.filter(w => !ids.has(w.id)));
+                };
+
+                const teacherSelect = (value, onChange, exclude, allowNone) => (
+                    <select className="border p-2 w-full rounded" value={value} onChange={e=>onChange(e.target.value)}>
+                        <option value="">{allowNone ? 'None' : 'Select'}</option>
+                        {faculty.filter(f => f.id !== exclude).map(f=><option key={f.id} value={f.id}>{f.name}</option>)}
+                    </select>
+                );
+                const subjectSelect = (value, onChange) => (
+                    <select className="border p-2 w-full rounded" value={value} onChange={e=>onChange(e.target.value)}>
+                        <option value="">Select</option>{subjects.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}
+                    </select>
+                );
 
                 return (
                     <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
                         <div className="lg:col-span-1 space-y-4">
                             <div className="bg-white p-4 rounded shadow border space-y-3">
-                                <div><label className="text-xs font-bold">Class</label><select className="border p-2 w-full rounded" value={selClass} onChange={e=>setSelClass(e.target.value)}>{classes.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></div>
-                                <div><label className="text-xs font-bold">Subject</label><select className="border p-2 w-full rounded" value={form.subId} onChange={e=>setForm({...form, subId:e.target.value})}><option value="">Select</option>{subjects.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</select></div>
-                                <div><label className="text-xs font-bold">Teacher</label><select className="border p-2 w-full rounded" value={form.teachId} onChange={e=>setForm({...form, teachId:e.target.value})}><option value="">Select</option>{faculty.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></div>
-                                <div><label className="text-xs font-bold">Assistant teacher (optional)</label><select className="border p-2 w-full rounded" value={form.assistId} onChange={e=>setForm({...form, assistId:e.target.value})}><option value="">None</option>{faculty.filter(f=>f.id!==form.teachId).map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></div>
-                                <div><label className="text-xs font-bold">Count</label><input type="number" className="border p-2 w-full rounded" value={form.count} onChange={e=>setForm({...form, count:parseInt(e.target.value)||1})}/></div>
+                                <div><label className="text-xs font-bold">Class</label><select className="border p-2 w-full rounded" value={selClass} onChange={e=>{ setWlClass(e.target.value); setEdit(null); }}>{classes.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></div>
+                                <div><label className="text-xs font-bold">Subject</label>{subjectSelect(form.subId, v=>setForm({...form, subId:v}))}</div>
+                                <div><label className="text-xs font-bold">Teacher</label>{teacherSelect(form.teachId, v=>setForm({...form, teachId:v}))}</div>
+                                <div><label className="text-xs font-bold">Assistant teacher (optional)</label>{teacherSelect(form.assistId, v=>setForm({...form, assistId:v}), form.teachId, true)}</div>
+                                <div><label className="text-xs font-bold">Periods per week</label><input type="number" min="1" max="25" value={form.count} onChange={e=>setForm({...form, count:e.target.value})} className="border p-2 w-full rounded"/></div>
                                 <button onClick={addCards} className="w-full bg-green-600 text-white p-2 rounded font-bold">Add Cards</button>
                             </div>
                         </div>
                         <div className="lg:col-span-2">
                             <div className="bg-white rounded shadow border overflow-hidden">
-                                <div className="bg-gray-100 p-3 font-bold border-b">Cards ({cw.length})</div>
-                                <div className="p-4 grid grid-cols-2 md:grid-cols-4 gap-2">
-                                    {cw.map(w => {
-                                        const s = subjects.find(x=>x.id==w.subjectId);
-                                        const t = faculty.find(x=>x.id==w.teacherId);
-                                        const a = w.assistantId && faculty.find(x=>x.id==w.assistantId);
+                                <div className="bg-gray-100 p-3 font-bold border-b">Lessons for {classes.find(c => c.id === selClass)?.name || '—'} ({plural(totalCards, 'card')})</div>
+                                <ul className="divide-y">
+                                    {groups.map(g => {
+                                        const s = subjects.find(x=>x.id==g.subjectId);
+                                        const t = faculty.find(x=>x.id==g.teacherId);
+                                        const a = g.assistantId && faculty.find(x=>x.id==g.assistantId);
+                                        const placed = g.cards.filter(isPlaced).length;
+                                        if (isEditing('lesson', selClass + '|' + g.key)) return (
+                                            <li key={g.key} className="p-3 bg-blue-50/40 space-y-2">
+                                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                                                    <label className="font-bold">Subject{subjectSelect(edit.draft.subjectId, v=>setDraft('subjectId', v))}</label>
+                                                    <label className="font-bold">Periods per week<input type="number" min="1" max="25" value={edit.draft.count} onChange={e=>setDraft('count', e.target.value)} onKeyDown={editKeys(()=>saveLesson(g))} className="border p-2 w-full rounded font-normal"/></label>
+                                                    <label className="font-bold">Teacher{teacherSelect(edit.draft.teacherId, v=>setDraft('teacherId', v))}</label>
+                                                    <label className="font-bold">Assistant (optional){teacherSelect(edit.draft.assistantId, v=>setDraft('assistantId', v), edit.draft.teacherId, true)}</label>
+                                                </div>
+                                                {placed > 0 && <div className="text-[11px] text-gray-500">{placed} of these are placed in the timetable and stay where they are. Reducing the periods removes unplaced cards first.</div>}
+                                                <EditButtons onSave={()=>saveLesson(g)} />
+                                            </li>
+                                        );
                                         return (
-                                            <div key={w.id} className={`p-2 rounded border text-xs flex justify-between items-center ${w.fixedDay !== undefined && w.fixedDay !== null ? 'bg-green-50 border-green-200' : 'bg-white'}`}>
-                                                <div><div className="font-bold">{s?.code}</div><div>{t?.short}{a ? ` + ${a.short}` : ''}</div></div>
-                                                <button onClick={()=>setWorkload(workload.filter(x=>x.id!==w.id))} className="text-red-400 hover:text-red-600"><Icon name="trash-2" className="w-3 h-3"/></button>
-                                            </div>
-                                        )
+                                            <li key={g.key} className="p-3 flex justify-between items-center gap-2 text-sm">
+                                                <div className="min-w-0">
+                                                    <div><span className="font-bold">{s?.code || '?'}</span> <span className="text-gray-500">{s?.name}</span></div>
+                                                    <div className="text-xs text-gray-600">{t?.name || 'No teacher'}{a ? ` + ${a.name}` : ''}</div>
+                                                </div>
+                                                <div className="flex items-center gap-4">
+                                                    <div className="text-right text-xs"><div className="font-bold">{g.cards.length}/week</div><div className={placed === g.cards.length ? 'text-green-600' : 'text-orange-600'}>{placed} placed</div></div>
+                                                    <RowActions onEdit={()=>startEdit('lesson', selClass + '|' + g.key, { subjectId: g.subjectId, teacherId: g.teacherId, assistantId: g.assistantId, count: g.cards.length })} onDelete={()=>deleteLesson(g)} />
+                                                </div>
+                                            </li>
+                                        );
                                     })}
-                                </div>
+                                    {groups.length === 0 && <li className="p-4 text-sm text-gray-400">No lessons yet. Add some on the left.</li>}
+                                </ul>
                             </div>
                         </div>
                     </div>
@@ -925,8 +1124,6 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
             };
 
             const ResultsTab = () => {
-                const [selectedSlot, setSelectedSlot] = useState(null);
-                const [showAllIssues, setShowAllIssues] = useState(false);
 
                 const input = engineInput(workload);
                 const check = ENGINE.validateTimetable(input);
@@ -1162,7 +1359,7 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
                     </div>
                     {isGenerating && <LoadingOverlay />}
                     <div className="px-4 mt-2 overflow-x-auto"><div className="flex space-x-1 border-b">{['faculty','entities','workload','constraints','results'].map(t=><button key={t} onClick={()=>setActiveTab(t)} className={`px-4 py-2 capitalize border-b-2 ${activeTab===t?'border-blue-600 text-blue-600':'border-transparent text-gray-500'}`}>{t}</button>)}</div></div>
-                    <div className="max-w-6xl mx-auto p-4">{activeTab==='faculty'&&<FacultyTab/>}{activeTab==='entities'&&<EntitiesTab/>}{activeTab==='workload'&&<WorkloadTab/>}{activeTab==='constraints'&&ConstraintsTab()}{activeTab==='results'&&<ResultsTab/>}</div>
+                    <div className="max-w-6xl mx-auto p-4">{activeTab==='faculty'&&FacultyTab()}{activeTab==='entities'&&EntitiesTab()}{activeTab==='workload'&&WorkloadTab()}{activeTab==='constraints'&&ConstraintsTab()}{activeTab==='results'&&ResultsTab()}</div>
                 </div>
             );
         };
