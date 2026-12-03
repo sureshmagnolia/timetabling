@@ -485,26 +485,127 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
                           onKeyDown={e => { if (e.key === 'Enter') e.target.blur(); }} className={className} />;
         };
 
+        // ---- XML import/export (aSc Timetables layout; also used as this app's full backup format) ----
+        // Extra attributes this app adds: unavailable="d-p;d-p" on teachers and classes, locked="1" on
+        // hand-placed cards, <settings> for the rules and <reserved> for reserved slots. aSc ignores them.
+        const splitList = (v) => (v || '').split(/[;,]/).map(x => x.trim()).filter(Boolean);
+
         const parseXMLData = (xmlText) => {
             const parser = new DOMParser();
             const doc = parser.parseFromString(xmlText, "text/xml");
-            const faculty = Array.from(doc.getElementsByTagName('teacher')).map(t => ({ id: t.getAttribute('id'), name: t.getAttribute('name'), short: t.getAttribute('short'), color: t.getAttribute('color') || '#e0f2f1' }));
-            const subjects = Array.from(doc.getElementsByTagName('subject')).map(s => ({ id: s.getAttribute('id'), name: s.getAttribute('name'), code: s.getAttribute('short') || s.getAttribute('name').substring(0, 5) }));
-            const classes = Array.from(doc.getElementsByTagName('class')).map(c => ({ id: c.getAttribute('id'), name: c.getAttribute('name'), short: c.getAttribute('short'), unavailable: [] }));
+            if (doc.getElementsByTagName('parsererror').length) throw new Error("this file isn't valid XML.");
+            const all = (tag) => Array.from(doc.getElementsByTagName(tag));
+            const faculty = all('teacher').map(t => ({ id: t.getAttribute('id'), name: t.getAttribute('name'), short: t.getAttribute('short') || '', color: t.getAttribute('color') || '#e0f2f1', unavailable: splitList(t.getAttribute('unavailable')) }));
+            const subjects = all('subject').map(s => ({ id: s.getAttribute('id'), name: s.getAttribute('name'), code: s.getAttribute('short') || (s.getAttribute('name') || '').substring(0, 5) }));
+            const classes = all('class').map(c => ({ id: c.getAttribute('id'), name: c.getAttribute('name'), short: c.getAttribute('short') || '', unavailable: splitList(c.getAttribute('unavailable')) }));
+            if (!faculty.length && !classes.length) throw new Error("no teachers or classes were found in this file.");
             const workload = [];
-            Array.from(doc.getElementsByTagName('lesson')).forEach(l => {
-                const tIds = l.getAttribute('teacherids').split(',');
-                const cIds = l.getAttribute('classids').split(',');
+            const lessonCards = new Map();                     // `${lessonId}|${classId}` -> cards, for placing <card>s
+            all('lesson').forEach(l => {
+                const lid = l.getAttribute('id');
+                const tIds = splitList(l.getAttribute('teacherids'));
+                const cIds = splitList(l.getAttribute('classids'));
                 const subId = l.getAttribute('subjectid');
                 const periods = parseFloat(l.getAttribute('periodsperweek') || l.getAttribute('periodspercard') || 1);
                 cIds.forEach(cId => {
+                    const list = [];
                     for(let i=0; i<periods; i++) {
-                        workload.push({ id: l.getAttribute('id') + cId + i + Math.random().toString(36).substr(2, 5), classId: cId, subjectId: subId, teacherId: tIds[0], assistantId: tIds[1]||null, hoursPerWeek: 1 });
+                        const card = { id: lid + cId + i + Math.random().toString(36).substr(2, 5), classId: cId, subjectId: subId, teacherId: tIds[0], assistantId: tIds[1]||null, hoursPerWeek: 1 };
+                        workload.push(card); list.push(card);
                     }
+                    lessonCards.set(`${lid}|${cId}`, list);
                 });
             });
-            return { faculty, subjects, classes, workload };
+            // Placed cards: days="01000" (one flag per day) and period="1"..."5".
+            let placed = 0, skipped = 0;
+            const lessonById = new Map(all('lesson').map(l => [l.getAttribute('id'), l]));
+            all('card').forEach(c => {
+                const lid = c.getAttribute('lessonid');
+                const d = (c.getAttribute('days') || '').indexOf('1');
+                const p = parseInt(c.getAttribute('period'));
+                const lesson = lessonById.get(lid);
+                if (!lesson || !(d >= 0 && d < 5 && p >= 1 && p <= 5)) { skipped++; return; }
+                splitList(lesson.getAttribute('classids')).forEach(cId => {
+                    const free = (lessonCards.get(`${lid}|${cId}`) || []).find(w => w.fixedDay === undefined);
+                    if (!free) { skipped++; return; }
+                    free.fixedDay = d; free.fixedPeriod = p; free.isManualLock = c.getAttribute('locked') === '1';
+                    placed++;
+                });
+            });
+            const s = doc.getElementsByTagName('settings')[0];
+            const constraints = s ? {
+                maxDailyHours: parseInt(s.getAttribute('maxdaily')) || 4, maxConsecutive: parseInt(s.getAttribute('maxconsecutive')) || 2,
+                ensureAllDaysEngaged: s.getAttribute('everyday') === '1', spreadSubjects: s.getAttribute('spread') !== '0',
+                timeLimitSec: parseInt(s.getAttribute('timelimit')) || 20 } : null;
+            const locks = {};
+            all('reserved').forEach(r => { locks[`${r.getAttribute('classid')}-${r.getAttribute('day')}-${r.getAttribute('period')}`] = r.getAttribute('subjectid'); });
+            return { faculty, subjects, classes, workload, constraints, locks, placed, skipped };
         };
+
+        const buildXML = ({ faculty, subjects, classes, workload, constraints, subjectLocks }) => {
+            const doc = document.implementation.createDocument(null, 'timetable', null);
+            const root = doc.documentElement;
+            root.setAttribute('importtype', 'database');
+            root.setAttribute('generator', 'Timetable Architect V5.1');
+            const el = (parent, tag, attrs) => { const e = doc.createElement(tag); Object.entries(attrs).forEach(([k, v]) => { if (v !== undefined && v !== null && v !== '') e.setAttribute(k, String(v)); }); parent.appendChild(e); return e; };
+            const group = (tag) => el(root, tag, {});
+            const T = group('teachers'); faculty.forEach(f => el(T, 'teacher', { id: f.id, name: f.name, short: f.short, color: f.color, unavailable: (f.unavailable || []).join(';') }));
+            const S = group('subjects'); subjects.forEach(s => el(S, 'subject', { id: s.id, name: s.name, short: s.code }));
+            const C = group('classes'); classes.forEach(c => el(C, 'class', { id: c.id, name: c.name, short: c.short, unavailable: (c.unavailable || []).join(';') }));
+            // One lesson per class + subject + teacher(s); periodsperweek = number of cards.
+            const lessons = new Map();
+            workload.forEach(w => {
+                const key = [w.classId, w.subjectId, w.teacherId, w.assistantId || ''].join('|');
+                if (!lessons.has(key)) lessons.set(key, { id: 'L' + (lessons.size + 1), w, cards: [] });
+                lessons.get(key).cards.push(w);
+            });
+            const L = group('lessons'), K = group('cards');
+            lessons.forEach(({ id, w, cards }) => {
+                el(L, 'lesson', { id, classids: w.classId, subjectid: w.subjectId, teacherids: [w.teacherId, w.assistantId].filter(Boolean).join(','), periodspercard: 1, periodsperweek: cards.length });
+                cards.filter(c => c.fixedDay !== undefined && c.fixedDay !== null).forEach(c => {
+                    const days = [0, 1, 2, 3, 4].map(d => d === Number(c.fixedDay) ? '1' : '0').join('');
+                    el(K, 'card', { lessonid: id, period: c.fixedPeriod, days, weeks: '1', terms: '1', locked: c.isManualLock ? '1' : undefined });
+                });
+            });
+            el(root, 'settings', { maxdaily: constraints.maxDailyHours, maxconsecutive: constraints.maxConsecutive, everyday: constraints.ensureAllDaysEngaged ? 1 : 0, spread: constraints.spreadSubjects === false ? 0 : 1, timelimit: constraints.timeLimitSec });
+            const R = group('reservedslots');
+            Object.entries(subjectLocks || {}).forEach(([key, subjectid]) => {
+                const m = /^(.*)-([^-]+)-([^-]+)$/.exec(key); if (m) el(R, 'reserved', { classid: m[1], day: m[2], period: m[3], subjectid });
+            });
+            return '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(doc).replace(/></g, '>\n<');
+        };
+
+        // Class-by-class timetable for Excel/Sheets.
+        const buildCSV = ({ faculty, subjects, classes, workload }) => {
+            const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+            const short = (list, id, key) => { const x = list.find(i => i.id == id); return x ? (x[key] || x.name) : ''; };
+            const rows = [];
+            classes.forEach(cls => {
+                rows.push([q(cls.name), ...PERIODS.map(p => q('P' + p))].join(','));
+                DAY_NAMES.forEach((dn, d) => {
+                    rows.push([q(dn), ...PERIODS.map(p => {
+                        if ((cls.unavailable || []).includes(`${d}-${p}`)) return q('(blocked)');
+                        const w = workload.find(x => x.classId === cls.id && x.fixedDay == d && x.fixedPeriod == p);
+                        if (!w) return q('');
+                        const t = [w.teacherId, w.assistantId].filter(Boolean).map(id => short(faculty, id, 'short')).join(' + ');
+                        return q(`${short(subjects, w.subjectId, 'code')} (${t})`);
+                    })].join(','));
+                });
+                const left = workload.filter(x => x.classId === cls.id && (x.fixedDay === undefined || x.fixedDay === null)).length;
+                if (left) rows.push(q(`Not placed: ${left} card${left > 1 ? 's' : ''}`));
+                rows.push('');
+            });
+            return '﻿' + rows.join('\r\n');
+        };
+
+        const downloadFile = (name, text, type) => {
+            const url = URL.createObjectURL(new Blob([text], { type }));
+            const a = document.createElement('a');
+            a.href = url; a.download = name;
+            document.body.appendChild(a); a.click(); a.remove();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        };
+        const fileStamp = () => new Date().toISOString().slice(0, 10);
 
         const TimetableApp = () => {
             const [subjectLocks, setSubjectLocks] = useState({});
@@ -567,13 +668,22 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
                 const reader = new FileReader();
                 reader.onload = (evt) => {
                     try {
-                        const { faculty: f, subjects: s, classes: c, workload: w } = parseXMLData(evt.target.result);
-                        setFaculty(f); setSubjects(s); setClasses(c); setWorkload(w);
-                        alert(`Imported successfully!`);
-                    } catch (err) { alert("Error parsing XML: " + err.message); }
+                        const r = parseXMLData(evt.target.result);
+                        setFaculty(r.faculty); setSubjects(r.subjects); setClasses(r.classes); setWorkload(r.workload);
+                        setSubjectLocks(r.locks);
+                        if (r.constraints) setConstraints({ ...DEFAULT_CONSTRAINTS, ...r.constraints });
+                        setMovingCard(null); setAvailFor(null); setLastRun(null); setGenerationError(null);
+                        alert(`Imported ${r.faculty.length} teachers, ${r.classes.length} classes, ${r.subjects.length} subjects and ${r.workload.length} cards`
+                            + (r.placed ? `, with ${r.placed} already placed in the timetable` : '') + '.'
+                            + (r.skipped ? `\n${r.skipped} placed card(s) didn't fit this 5-day × 5-period week and were left in the deck.` : ''));
+                    } catch (err) { alert("Couldn't import: " + err.message); }
                 };
                 reader.readAsText(file);
+                e.target.value = '';                           // allow importing the same file again
             };
+
+            const handleExportXML = () => downloadFile(`timetable-${fileStamp()}.xml`, buildXML({ faculty, subjects, classes, workload, constraints, subjectLocks }), 'application/xml');
+            const handleExportCSV = () => downloadFile(`timetable-${fileStamp()}.csv`, buildCSV({ faculty, subjects, classes, workload }), 'text/csv;charset=utf-8');
 
             const handleGenerate = () => {
                 const conflicts = checkPreConditions();
@@ -1041,11 +1151,13 @@ if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScop
 
             return (
                 <div className="min-h-screen pb-20">
-                    <div className="bg-white border-b sticky top-0 z-10 px-4 h-16 flex items-center justify-between shadow-sm">
+                    <div className="bg-white border-b sticky top-0 z-10 px-4 min-h-16 py-2 flex flex-wrap gap-2 items-center justify-between shadow-sm">
                         <h1 className="font-bold text-xl flex items-center gap-2"><Icon name="calendar" /> Timetable Architect V5.1</h1>
-                        <div className="flex gap-4 items-center">
+                        <div className="flex gap-2 items-center flex-wrap justify-end">
                             <span className={`text-xs font-bold text-green-600 transition-opacity ${saveStatus?'opacity-100':'opacity-0'}`}>Saved</span>
                             <div className="relative overflow-hidden"><button className="text-xs bg-slate-100 px-3 py-1 rounded hover:bg-slate-200 border flex gap-1 items-center"><Icon name="upload" className="w-3 h-3"/> Import XML</button><input type="file" ref={fileInputRef} onChange={handleFileUpload} className="absolute inset-0 opacity-0 cursor-pointer" accept=".xml"/></div>
+                            <button onClick={handleExportXML} title="Full backup: teachers, classes, cards, placements and rules. Re-import it any time." className="text-xs bg-slate-100 px-3 py-1 rounded hover:bg-slate-200 border flex gap-1 items-center"><Icon name="download" className="w-3 h-3"/> Export XML</button>
+                            <button onClick={handleExportCSV} title="The timetable, class by class, for Excel or Google Sheets." className="text-xs bg-slate-100 px-3 py-1 rounded hover:bg-slate-200 border flex gap-1 items-center"><Icon name="table" className="w-3 h-3"/> Export CSV</button>
                         </div>
                     </div>
                     {isGenerating && <LoadingOverlay />}

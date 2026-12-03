@@ -4,7 +4,9 @@ A college timetable builder that runs entirely in the browser — no API key, no
 
 ## Features
 
-- **Import aSc Timetables XML** (teachers, subjects, classes, lessons including assistant teachers)
+- **Import aSc Timetables XML** (teachers, subjects, classes, lessons including assistant teachers, and any lessons already placed)
+- **Export XML:** a full backup (teachers, classes, subjects, cards, placements, hand-locks, unavailable times and rules) that you can re-import any time
+- **Export CSV:** the timetable class by class, for Excel or Google Sheets
 - **Card deck workflow:** add lesson cards per class (with an optional assistant teacher), place or move them by hand, block slots
 - **Teacher availability:** mark the periods each teacher can't teach (Faculty tab → *Set unavailable times*)
 - **Auto-Fill:** an autonomous solver fills every unlocked card, in a background worker with live progress. **Stop** keeps the best timetable found so far
