@@ -3,13 +3,14 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Timetable Architect V5.0</title>
-    
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
-    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
-    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-    <script src="https://unpkg.com/lucide@latest"></script>
+    <title>Timetable Architect V5.1</title>
+
+    <!-- Library versions are pinned so a future release can't break the app. -->
+    <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+    <script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone@7.26.4/babel.min.js"></script>
+    <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
     
     <style>
         .no-scrollbar::-webkit-scrollbar { display: none; }
@@ -22,36 +23,54 @@
     <div id="root"></div>
 
     <script id="worker-script" type="javascript/worker">
-// ===== Timetable solver (runs inside a Web Worker; also testable in Node) =====
-// Most-constrained-first backtracking with forward checking, symmetry breaking,
-// random restarts and a time limit. Returns the best partial result if it can't finish.
+// ===== Timetable engine: solver + rule checker =====
+// The same code runs in the Web Worker (Auto-Fill), on the page (live checks) and in Node tests.
+const TT_DAYS = 5, TT_PERIODS = 5;
+const TT_DAY_NAMES = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
+const ttSlotName = (d, p) => `${TT_DAY_NAMES[d] || 'Day ' + (+d + 1)} P${p}`;
+const ttParseSlot = k => {
+    const [d, p] = String(k).split('-').map(Number);
+    return (d >= 0 && d < TT_DAYS && p >= 1 && p <= TT_PERIODS) ? { d, p } : null;
+};
+// Slot-lock keys look like `${classId}-${day}-${period}`; class ids may themselves contain '-'.
+const ttParseLockKey = key => { const m = /^(.*)-([^-]+)-([^-]+)$/.exec(key); return m ? { classId: m[1], d: m[2], p: m[3] } : null; };
+const ttHas = v => v !== undefined && v !== null && v !== '';
+const ttIsPlaced = w => ttHas(w.fixedDay) && ttHas(w.fixedPeriod);
+const ttTeachers = w => [...new Set([w.teacherId, w.assistantId].filter(Boolean))];
+const ttLimits = (constraints = {}) => ({
+    maxDaily: Math.max(1, parseInt(constraints.maxDailyHours) || TT_PERIODS),
+    maxConsec: Math.max(1, parseInt(constraints.maxConsecutive) || TT_PERIODS),
+    allDays: !!constraints.ensureAllDaysEngaged,
+});
+
+// ---------------------------------------------------------------------------
+// Solver: most-constrained-first backtracking with forward checking, symmetry
+// breaking, random restarts and a time limit. Every rule is a hard rule except
+// "spread subjects", which is relaxed only when no spread timetable exists.
+// Returns the best partial result (which still obeys every rule) if it can't finish.
+// ---------------------------------------------------------------------------
 function solveTimetable(input, onProgress) {
     const { workload = [], classes = [], faculty = [], constraints = {}, subjectLocks = {} } = input;
-    const D = 5, P = 5, SLOTS = D * P;                 // days 0-4, periods 1-5
+    const D = TT_DAYS, P = TT_PERIODS, SLOTS = D * P;
     const slotOf = (d, p) => d * P + (p - 1);
     const dayOf = s => Math.floor(s / P);
     const periodOf = s => (s % P) + 1;
 
-    const maxDaily = Math.max(1, parseInt(constraints.maxDailyHours) || P);
-    const maxConsec = Math.max(1, parseInt(constraints.maxConsecutive) || P);
-    const allDays = !!constraints.ensureAllDaysEngaged;
+    const { maxDaily, maxConsec, allDays } = ttLimits(constraints);
     const spreadPref = constraints.spreadSubjects !== false;
     const timeLimit = Math.max(1000, (parseFloat(constraints.timeLimitSec) || 20) * 1000);
     const deadline = Date.now() + timeLimit;
 
     const warnings = [];
     const facultyName = id => (faculty.find(f => f.id === id) || {}).name || `Teacher ${id}`;
+    const className = id => (classes.find(c => c.id === id) || {}).name || `Class ${id}`;
     const classIds = new Set(classes.map(c => c.id));
 
     // ---- Static data ----
-    const blocked = {};
-    classes.forEach(c => {
-        blocked[c.id] = new Array(SLOTS).fill(false);
-        (c.unavailable || []).forEach(k => {
-            const [d, p] = String(k).split('-').map(Number);
-            if (d >= 0 && d < D && p >= 1 && p <= P) blocked[c.id][slotOf(d, p)] = true;
-        });
-    });
+    const toMask = keys => { const a = new Array(SLOTS).fill(false); (keys || []).forEach(k => { const x = ttParseSlot(k); if (x) a[slotOf(x.d, x.p)] = true; }); return a; };
+    const blocked = {}; classes.forEach(c => blocked[c.id] = toMask(c.unavailable));
+    const teacherOff = {}; faculty.forEach(f => teacherOff[f.id] = toMask(f.unavailable));
+    const off = (t, s) => !!(teacherOff[t] && teacherOff[t][s]);
     const lockAt = (classId, s) => subjectLocks[`${classId}-${dayOf(s)}-${periodOf(s)}`];
 
     // ---- Mutable state ----
@@ -64,27 +83,52 @@ function solveTimetable(input, onProgress) {
     const sd = (c, s) => subjDay[sdKey(c, s)] || (subjDay[sdKey(c, s)] = new Array(D).fill(0));
     const subjTotal = {};
 
+    const dayCount = (busy, d) => { let n = 0; for (let p = 0; p < P; p++) if (busy[d * P + p]) n++; return n; };
+    const runWith = (busy, s) => {
+        const d0 = dayOf(s) * P; let run = 1;
+        for (let i = s - 1; i >= d0 && busy[i]; i--) run++;
+        for (let i = s + 1; i < d0 + P && busy[i]; i++) run++;
+        return run;
+    };
+    // Can teacher t take one more lesson at slot s without breaking a rule?
+    const teacherFits = (t, s) => {
+        const b = tBusy(t);
+        return !b[s] && !off(t, s) && dayCount(b, dayOf(s)) < maxDaily && runWith(b, s) <= maxConsec;
+    };
+
     const cards = workload.filter(w => {
         if (!classIds.has(w.classId)) { warnings.push(`Skipped a card for a deleted class.`); return false; }
         if (!w.teacherId) { warnings.push(`Skipped a card with no teacher.`); return false; }
         return true;
     });
+    const classLoad = {};
     cards.forEach(w => {
-        [w.teacherId, w.assistantId].filter(Boolean).forEach(t => { tBusy(t); teacherLoad[t] = (teacherLoad[t] || 0) + 1; });
+        ttTeachers(w).forEach(t => { tBusy(t); teacherLoad[t] = (teacherLoad[t] || 0) + 1; });
         subjTotal[sdKey(w.classId, w.subjectId)] = (subjTotal[sdKey(w.classId, w.subjectId)] || 0) + 1;
+        classLoad[w.classId] = (classLoad[w.classId] || 0) + 1;
     });
     Object.keys(teacherLoad).forEach(t => {
+        const free = teacherOff[t] ? teacherOff[t].filter(x => !x).length : SLOTS;
         if (teacherLoad[t] > maxDaily * D)
             warnings.push(`${facultyName(t)} has ${teacherLoad[t]} periods but the daily limit allows at most ${maxDaily * D} a week.`);
+        else if (teacherLoad[t] > free)
+            warnings.push(`${facultyName(t)} has ${teacherLoad[t]} periods but is available for only ${free}.`);
+    });
+    Object.keys(classLoad).forEach(c => {
+        const free = blocked[c].filter(x => !x).length;
+        if (classLoad[c] > free) warnings.push(`${className(c)} has ${classLoad[c]} cards but only ${free} open slots.`);
     });
 
-    // ---- Manual locks are placed first and never moved ----
+    // ---- Hand-placed (locked) cards are placed first and never moved ----
     const tasksByKey = new Map();
     cards.forEach(w => {
-        const teachers = [w.teacherId, w.assistantId].filter(Boolean);
-        if (w.fixedDay !== undefined && w.fixedDay !== null && w.fixedPeriod !== undefined && w.fixedPeriod !== null) {
+        const teachers = ttTeachers(w);
+        if (ttIsPlaced(w)) {
             const s = slotOf(parseInt(w.fixedDay), parseInt(w.fixedPeriod));
-            if (classBusy[w.classId][s] || teachers.some(t => tBusy(t)[s])) warnings.push(`Two locked cards clash at Day ${dayOf(s) + 1} P${periodOf(s)}.`);
+            const where = ttSlotName(dayOf(s), periodOf(s));
+            if (classBusy[w.classId][s] || teachers.some(t => tBusy(t)[s])) warnings.push(`Two locked cards clash at ${where}.`);
+            if (blocked[w.classId][s]) warnings.push(`A locked card for ${className(w.classId)} is in a blocked slot (${where}).`);
+            teachers.filter(t => off(t, s)).forEach(t => warnings.push(`A locked card puts ${facultyName(t)} at ${where}, when they are unavailable.`));
             classBusy[w.classId][s] = true;
             teachers.forEach(t => tBusy(t)[s] = true);
             sd(w.classId, w.subjectId)[dayOf(s)]++;
@@ -107,30 +151,23 @@ function solveTimetable(input, onProgress) {
     // ---- Slot locks ("this period is for subject X") are filled before the search ----
     const preAssigned = [];
     Object.entries(subjectLocks).forEach(([key, subjectId]) => {
-        const [classId, d, p] = key.split('-');
-        if (d === 'Any' || !classBusy[classId]) return;
-        const s = slotOf(parseInt(d), parseInt(p));
-        if (blocked[classId][s] || classBusy[classId][s]) return;
-        const task = tasks.find(t => t.classId === classId && t.subjectId === subjectId && t.remaining > 0
-            && t.teachers.every(x => !tBusy(x)[s]));
-        if (!task) { warnings.push(`A locked slot (Day ${+d + 1} P${p}) could not be filled.`); return; }
+        const k = ttParseLockKey(key);
+        if (!k || k.d === 'Any' || !classBusy[k.classId]) return;
+        const d = parseInt(k.d), p = parseInt(k.p);
+        if (!(d >= 0 && d < D && p >= 1 && p <= P)) return;
+        const s = slotOf(d, p);
+        if (blocked[k.classId][s] || classBusy[k.classId][s]) return;
+        const task = tasks.find(t => t.classId === k.classId && t.subjectId === subjectId && t.remaining > 0
+            && t.teachers.every(x => teacherFits(x, s)));
+        if (!task) { warnings.push(`A reserved slot (${className(k.classId)} ${ttSlotName(d, p)}) could not be filled.`); return; }
         const cardId = task.cardIds.pop();
         task.remaining--;
-        classBusy[classId][s] = true;
+        classBusy[k.classId][s] = true;
         task.teachers.forEach(x => { tBusy(x)[s] = true; teacherLeft[x]--; });
-        sd(classId, subjectId)[parseInt(d)]++;
-        preAssigned.push({ id: cardId, d: parseInt(d), p: parseInt(p) });
+        sd(k.classId, subjectId)[d]++;
+        preAssigned.push({ id: cardId, d, p });
     });
     const searchTasks = tasks.filter(t => t.remaining > 0);
-
-    // ---- Constraint checks ----
-    const dayCount = (busy, d) => { let n = 0; for (let p = 0; p < P; p++) if (busy[d * P + p]) n++; return n; };
-    const runWith = (busy, s) => {
-        const d0 = dayOf(s) * P; let run = 1;
-        for (let i = s - 1; i >= d0 && busy[i]; i--) run++;
-        for (let i = s + 1; i < d0 + P && busy[i]; i++) run++;
-        return run;
-    };
 
     let spread = spreadPref, passDeadline = deadline;
     const candidates = (task, ordered) => {
@@ -146,9 +183,8 @@ function solveTimetable(input, onProgress) {
             if (spread && days[d] >= cap) continue;
             let ok = true, fresh = 0;
             for (const t of task.teachers) {
-                const b = tBusy(t);
-                if (b[s] || dayCount(b, d) >= maxDaily || runWith(b, s) > maxConsec) { ok = false; break; }
-                if (allDays && dayCount(b, d) === 0) fresh++;
+                if (!teacherFits(t, s)) { ok = false; break; }
+                if (allDays && dayCount(tBusy(t), d) === 0) fresh++;
             }
             if (!ok) continue;
             out.push(ordered ? { s, score: s - fresh * 6 + days[d] * 4 + Math.random() * 3 } : { s });
@@ -157,13 +193,19 @@ function solveTimetable(input, onProgress) {
         return out.map(o => o.s);
     };
 
-    // "All days engaged": a teacher with at least D periods must still be able to reach every empty day.
+    // "All days engaged": a teacher with at least D periods must still be able to reach every empty day
+    // (on a day they are available).
     const allDaysViolated = () => {
         if (!allDays) return false;
         for (const t in teacherLeft) {
             if (teacherLoad[t] < D) continue;
             const b = tBusy(t); let empty = 0;
-            for (let d = 0; d < D; d++) if (dayCount(b, d) === 0) empty++;
+            for (let d = 0; d < D; d++) {
+                if (dayCount(b, d) > 0) continue;
+                let open = false;
+                for (let p = 0; p < P; p++) if (!off(t, d * P + p)) { open = true; break; }
+                if (open) empty++;
+            }
             if (empty > teacherLeft[t]) return true;
         }
         return false;
@@ -180,26 +222,36 @@ function solveTimetable(input, onProgress) {
 
     // ---- Search ----
     let placed = preAssigned.length, best = { count: -1, assignments: [] }, steps = 0, aborted = false, lastPing = 0;
+    let bestVersion = 0, sentVersion = 0;
     const snapshot = () => {
         if (placed <= best.count) return;
         const a = [...preAssigned];
         tasks.forEach(t => t.stack.forEach((s, i) => a.push({ id: t.cardIds[i], d: dayOf(s), p: periodOf(s) })));
         best = { count: placed, assignments: a };
+        bestVersion++;
+    };
+    const ping = (force) => {
+        const now = Date.now();
+        if (!onProgress || (!force && now - lastPing <= 150)) return;
+        lastPing = now;
+        const fresh = bestVersion !== sentVersion; sentVersion = bestVersion;
+        onProgress(Math.max(0, best.count), totalToPlace, steps, fresh ? best.assignments : null);
     };
 
     let stepLimit = 0;
     const search = () => {
         steps++;
         if ((steps & 255) === 0) {
-            const now = Date.now();
-            if (now > deadline || now > passDeadline) aborted = true;
-            if (onProgress && now - lastPing > 150) { lastPing = now; onProgress(best.count < 0 ? 0 : best.count, totalToPlace, steps); }
+            if (Date.now() > deadline || Date.now() > passDeadline) aborted = true;
+            ping(false);
         }
         if (aborted || steps > stepLimit) return false;
-        snapshot();
+        // Check the rules BEFORE recording this state as the best so far, so a saved
+        // result can never break the "every day" rule.
         if (allDaysViolated()) return false;
+        snapshot();
 
-        let pick = null, pickSlack = Infinity, pickCands = null;
+        let pick = null, pickSlack = Infinity;
         for (const t of searchTasks) {
             if (t.remaining === 0) continue;
             const c = candidates(t, false);
@@ -209,8 +261,7 @@ function solveTimetable(input, onProgress) {
             if (key < pickSlack) { pick = t; pickSlack = key; }
         }
         if (!pick) return true;                            // everything placed
-        pickCands = candidates(pick, true);
-        for (const s of pickCands) {
+        for (const s of candidates(pick, true)) {
             place(pick, s, true); placed++;
             if (search()) return true;
             place(pick, s, false); placed--;
@@ -220,14 +271,18 @@ function solveTimetable(input, onProgress) {
     };
 
     // Greedy fill so the partial result is as full as possible when no complete timetable is found.
+    // Every placement still obeys every rule.
     const greedyFill = () => {
         let progress = true;
         while (progress) {
             progress = false;
             for (const t of searchTasks) {
                 if (!t.remaining) continue;
-                const c = candidates(t, true);
-                if (c.length) { place(t, c[0], true); placed++; progress = true; }
+                for (const s of candidates(t, true)) {
+                    place(t, s, true); placed++;
+                    if (!allDaysViolated()) { progress = true; break; }
+                    place(t, s, false); placed--;
+                }
             }
         }
         snapshot();
@@ -247,36 +302,188 @@ function solveTimetable(input, onProgress) {
             for (let i = searchTasks.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [searchTasks[i], searchTasks[j]] = [searchTasks[j], searchTasks[i]]; }
             if (search()) { success = true; snapshot(); break outer; }
             reset();
+            if (attempt === 1) {
+                // Record a good partial timetable early, so pressing Stop keeps something useful.
+                const keep = spread; spread = false; greedyFill(); reset(); spread = keep; ping(true);
+            }
             if (attempt > 5000) break;
         }
         aborted = false;
     }
 
     if (!success) { spread = false; reset(); greedyFill(); }
+    ping(true);
 
     const unplaced = totalToPlace - Math.max(0, best.count);
     let reason = null;
     if (!success) {
-        reason = `Placed ${best.count} of ${totalToPlace} cards; ${unplaced} left in the deck. `
-            + (warnings.length ? warnings.join(' ') + ' ' : '')
-            + 'Try raising the daily or consecutive limit, unblocking slots, or removing clashing locks.';
+        reason = `Placed ${Math.max(0, best.count)} of ${totalToPlace} cards; ${unplaced} left in the deck. `
+            + (warnings.length ? [...new Set(warnings)].join(' ') + ' ' : '')
+            + 'Try raising the daily or consecutive limit, freeing up blocked or unavailable slots, or removing clashing locks.';
     }
     return { success, assignments: best.assignments, placed: Math.max(0, best.count), total: totalToPlace,
-             warnings, reason, relaxedSpread: success && spreadPref && !spread, attempts: attempt };
+             warnings: [...new Set(warnings)], reason, relaxedSpread: success && spreadPref && !spread, attempts: attempt };
 }
 
+// ---------------------------------------------------------------------------
+// Checker: lists every rule the current timetable breaks. Used for the live
+// "Timetable check" panel, before Auto-Fill, and in tests.
+// ---------------------------------------------------------------------------
+function validateTimetable(input) {
+    const { workload = [], classes = [], faculty = [], constraints = {}, subjectLocks = {} } = input;
+    const D = TT_DAYS, P = TT_PERIODS;
+    const { maxDaily, maxConsec, allDays } = ttLimits(constraints);
+    const classMap = new Map(classes.map(c => [c.id, c]));
+    const facMap = new Map(faculty.map(f => [f.id, f]));
+    const tName = id => (facMap.get(id) || {}).name || `Teacher ${id}`;
+    const cName = id => (classMap.get(id) || {}).name || `Class ${id}`;
+    const issues = [];
+    const add = (type, msg, cardIds) => issues.push({ type, msg, cardIds: cardIds || [] });
 
-        self.onmessage = function (e) {
-            const result = solveTimetable(e.data, (current, total, steps) =>
-                self.postMessage({ type: 'progress', current, total, stats: { steps } }));
-            self.postMessage({ type: 'done', ...result });
-        };
+    const classAt = new Map(), teacherAt = new Map(), grids = {}, load = {}, unplaced = {};
+    let placed = 0, total = 0;
+    workload.forEach(w => {
+        const cls = classMap.get(w.classId);
+        if (!cls) return;                                  // card for a deleted class: ignored everywhere
+        total++;
+        const ts = ttTeachers(w);
+        ts.forEach(t => load[t] = (load[t] || 0) + 1);
+        if (!ttIsPlaced(w)) { ts.forEach(t => unplaced[t] = (unplaced[t] || 0) + 1); return; }
+        const d = Number(w.fixedDay), p = Number(w.fixedPeriod);
+        if (!(d >= 0 && d < D && p >= 1 && p <= P)) { add('slot', `A ${cls.name} card is in an invalid slot.`, [w.id]); return; }
+        placed++;
+        const key = `${d}-${p}`, where = ttSlotName(d, p);
+        if ((cls.unavailable || []).includes(key)) add('blocked', `${cls.name} has a lesson in blocked slot ${where}.`, [w.id]);
+        const lk = subjectLocks[`${w.classId}-${d}-${p}`];
+        if (lk && lk !== w.subjectId) add('lock', `${cls.name} ${where} is reserved for another subject.`, [w.id]);
+        const ck = w.classId + '|' + key;
+        if (!classAt.has(ck)) classAt.set(ck, []);
+        classAt.get(ck).push(w);
+        ts.forEach(t => {
+            const tk = t + '|' + key;
+            if (!teacherAt.has(tk)) teacherAt.set(tk, []);
+            teacherAt.get(tk).push(w);
+            const f = facMap.get(t);
+            if (f && (f.unavailable || []).includes(key)) add('unavailable', `${tName(t)} is teaching ${cls.name} at ${where} but is marked unavailable then.`, [w.id]);
+            const g = grids[t] || (grids[t] = Array.from({ length: D }, () => new Array(P + 1).fill(null)));
+            g[d][p] = w.id;
+        });
+    });
+
+    classAt.forEach((list, k) => {
+        if (list.length < 2) return;
+        const [, key] = k.split(/\|(?=[^|]*$)/); const [d, p] = key.split('-').map(Number);
+        add('clash', `${cName(list[0].classId)} has ${list.length} lessons at the same time (${ttSlotName(d, p)}).`, list.map(w => w.id));
+    });
+    teacherAt.forEach((list, k) => {
+        if (list.length < 2) return;
+        const i = k.lastIndexOf('|'); const t = k.slice(0, i); const [d, p] = k.slice(i + 1).split('-').map(Number);
+        add('clash', `${tName(t)} is booked in ${list.length} places at ${ttSlotName(d, p)} (${list.map(w => cName(w.classId)).join(', ')}).`, list.map(w => w.id));
+    });
+
+    Object.keys(grids).forEach(t => {
+        const g = grids[t];
+        for (let d = 0; d < D; d++) {
+            const ids = g[d].filter(Boolean);
+            if (ids.length > maxDaily) add('daily', `${tName(t)} teaches ${ids.length} periods on ${TT_DAY_NAMES[d]} (limit ${maxDaily}).`, ids);
+            let run = [];
+            for (let p = 1; p <= P + 1; p++) {
+                if (p <= P && g[d][p]) { run.push(g[d][p]); continue; }
+                if (run.length > maxConsec) add('consecutive', `${tName(t)} teaches ${run.length} periods in a row on ${TT_DAY_NAMES[d]} (limit ${maxConsec}).`, run);
+                run = [];
+            }
+        }
+    });
+
+    if (allDays) {
+        Object.keys(load).forEach(t => {
+            if (load[t] < D || unplaced[t]) return;        // rule applies to 5+ periods; judged once all are placed
+            const g = grids[t];
+            const f = facMap.get(t);
+            for (let d = 0; d < D; d++) {
+                if (g && g[d].some(Boolean)) continue;
+                const fullyOff = f && [1, 2, 3, 4, 5].every(p => (f.unavailable || []).includes(`${d}-${p}`));
+                if (!fullyOff) add('alldays', `${tName(t)} has no lessons on ${TT_DAY_NAMES[d]} (rule: teach every day).`, []);
+            }
+        });
+    }
+
+    return { issues, placed, total, complete: placed === total, ok: issues.length === 0 };
+}
+
+// ---------------------------------------------------------------------------
+// Can this card go into this slot? Used for hand moves. "hard" problems are
+// clashes and blocked/unavailable slots (never allowed); "rules" are limits the
+// user may knowingly override. Whatever card already sits in that class slot is
+// moved back to the deck, so it is not counted.
+// ---------------------------------------------------------------------------
+function placementProblems(input, cardId, d, p) {
+    const { workload = [], classes = [], faculty = [], constraints = {}, subjectLocks = {} } = input;
+    const { maxDaily, maxConsec } = ttLimits(constraints);
+    d = Number(d); p = Number(p);
+    const hard = [], rules = [];
+    const card = workload.find(w => w.id === cardId);
+    if (!card) return { hard: ['This card no longer exists.'], rules };
+    const cls = classes.find(c => c.id === card.classId);
+    const key = `${d}-${p}`, where = ttSlotName(d, p);
+    const cName = id => (classes.find(c => c.id === id) || {}).name || 'another class';
+    if (cls && (cls.unavailable || []).includes(key)) hard.push(`${cls.name} is blocked at ${where}.`);
+    const lk = subjectLocks[`${card.classId}-${d}-${p}`];
+    if (lk && lk !== card.subjectId) hard.push(`${where} is reserved for another subject.`);
+    const others = workload.filter(w => w.id !== card.id && ttIsPlaced(w) && classes.some(c => c.id === w.classId)
+        && !(w.classId === card.classId && Number(w.fixedDay) === d && Number(w.fixedPeriod) === p));
+    ttTeachers(card).forEach(t => {
+        const f = faculty.find(x => x.id === t);
+        const name = (f || {}).name || `Teacher ${t}`;
+        if (f && (f.unavailable || []).includes(key)) hard.push(`${name} is unavailable at ${where}.`);
+        const sameDay = others.filter(w => Number(w.fixedDay) === d && ttTeachers(w).includes(t));
+        const clash = sameDay.find(w => Number(w.fixedPeriod) === p);
+        if (clash) hard.push(`${name} is already teaching ${cName(clash.classId)} at ${where}.`);
+        const periods = new Set(sameDay.map(w => Number(w.fixedPeriod))); periods.add(p);
+        if (periods.size > maxDaily) rules.push(`${name} would teach ${periods.size} periods on ${TT_DAY_NAMES[d]} (limit ${maxDaily}).`);
+        let run = 1;
+        for (let q = p - 1; periods.has(q); q--) run++;
+        for (let q = p + 1; periods.has(q); q++) run++;
+        if (run > maxConsec) rules.push(`${name} would teach ${run} periods in a row (limit ${maxConsec}).`);
+    });
+    return { hard, rules };
+}
+
+// Only wire up the message handler when running as a Web Worker.
+if (typeof WorkerGlobalScope !== 'undefined' && self instanceof WorkerGlobalScope) {
+    self.onmessage = function (e) {
+        const result = solveTimetable(e.data, (current, total, steps, best) =>
+            self.postMessage({ type: 'progress', current, total, steps, best }));
+        self.postMessage({ type: 'done', ...result });
+    };
+}
     </script>
 
     <script type="text/babel">
         const { useState, useEffect, useRef } = React;
         const { createRoot } = ReactDOM;
         const Icon = ({ name, className, onClick }) => <i data-lucide={name} className={className} onClick={onClick}></i>;
+
+        // The solver and rule checker live in the worker script above; load the same code here
+        // so the page can check the timetable live.
+        const ENGINE = new Function(document.getElementById('worker-script').textContent
+            + '\nreturn { solveTimetable, validateTimetable, placementProblems, TT_DAY_NAMES };')();
+        const DAY_NAMES = ENGINE.TT_DAY_NAMES;
+        const PERIODS = [1, 2, 3, 4, 5];
+
+        // Number box that lets you type freely and applies the value (clamped) when you leave the box or press Enter.
+        const NumField = ({ value, min, max, onCommit, className }) => {
+            const [text, setText] = useState(String(value));
+            useEffect(() => setText(String(value)), [value]);
+            const commit = () => {
+                const n = parseInt(text);
+                const v = Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : value;
+                setText(String(v));
+                if (v !== value) onCommit(v);
+            };
+            return <input type="number" min={min} max={max} value={text} onChange={e => setText(e.target.value)} onBlur={commit}
+                          onKeyDown={e => { if (e.key === 'Enter') e.target.blur(); }} className={className} />;
+        };
 
         const parseXMLData = (xmlText) => {
             const parser = new DOMParser();
@@ -308,6 +515,8 @@ function solveTimetable(input, onProgress) {
             const fileInputRef = useRef(null);
             const workerRef = useRef(null);
             const [movingCard, setMovingCard] = useState(null);
+            const [availFor, setAvailFor] = useState(null);      // teacher whose availability grid is open
+            const bestRef = useRef(null);                        // best result the solver has reported so far
 
             const [progress, setProgress] = useState({ current: 0, total: 0, stats: {}, elapsed: 0 });
             const [faculty, setFaculty] = useState([{ id: '1', name: 'Teacher A', short: 'TA', color: '#ffebee' }]);
@@ -344,23 +553,12 @@ function solveTimetable(input, onProgress) {
 
             useEffect(() => { if(window.lucide) window.lucide.createIcons(); });
 
+            const engineInput = (wl) => ({ workload: wl, classes, faculty, constraints, subjectLocks });
+
+            // Hand-placed cards are never moved by Auto-Fill, so they must not break any rule themselves.
             const checkPreConditions = () => {
-                const errors = [];
-                const roomMap = {};
-                const teacherMap = {};
-                workload.forEach(w => {
-                    if (w.isManualLock && w.fixedDay !== undefined && w.fixedPeriod !== undefined) {
-                        const rKey = `${w.classId}-${w.fixedDay}-${w.fixedPeriod}`;
-                        const cName = classes.find(c=>c.id===w.classId)?.name;
-                        if (roomMap[rKey]) errors.push(`Double Booking: ${cName} at Day ${parseInt(w.fixedDay)+1} P${w.fixedPeriod}`); else roomMap[rKey] = true;
-                        [w.teacherId, w.assistantId].filter(Boolean).forEach(tid => {
-                            const tKey = `${tid}-${w.fixedDay}-${w.fixedPeriod}`;
-                            const tName = faculty.find(f=>f.id===tid)?.name;
-                            if (teacherMap[tKey]) errors.push(`Conflict: ${tName} at Day ${parseInt(w.fixedDay)+1} P${w.fixedPeriod}`); else teacherMap[tKey] = true;
-                        });
-                    }
-                });
-                return errors;
+                const lockedOnly = workload.map(w => w.isManualLock ? w : { ...w, fixedDay: undefined, fixedPeriod: undefined });
+                return ENGINE.validateTimetable(engineInput(lockedOnly)).issues.map(i => i.msg);
             };
 
             const handleFileUpload = (e) => {
@@ -379,11 +577,13 @@ function solveTimetable(input, onProgress) {
 
             const handleGenerate = () => {
                 const conflicts = checkPreConditions();
-                if (conflicts.length > 0) return alert("Please fix these locked-card conflicts first:\n" + [...new Set(conflicts)].join("\n"));
+                if (conflicts.length > 0) return alert("Your hand-placed cards break these rules. Move them or send them to the deck first:\n\n• " + [...new Set(conflicts)].join("\n• "));
                 setIsGenerating(true);
                 setGenerationError(null);
+                setMovingCard(null);
                 setActiveTab('results');
                 setProgress({ current: 0, total: 0, stats: {}, elapsed: 0 });
+                bestRef.current = null;
 
                 const blob = new Blob([document.getElementById('worker-script').textContent], { type: "text/javascript" });
                 const worker = new Worker(URL.createObjectURL(blob));
@@ -392,6 +592,7 @@ function solveTimetable(input, onProgress) {
                 worker.onmessage = (e) => {
                     const { type, assignments, success } = e.data;
                     if (type === 'progress') {
+                        if (e.data.best) bestRef.current = e.data.best;
                         setProgress(e.data);
                     } else if (type === 'done') {
                         applyAutoAssignments(assignments);
@@ -410,15 +611,25 @@ function solveTimetable(input, onProgress) {
                 worker.postMessage({ workload: solverWorkload, classes, faculty, constraints, subjectLocks });
             };
 
+            // Stop keeps the best timetable found so far (it obeys every rule; some cards may stay in the deck).
             const handleStop = () => {
                 if (workerRef.current) workerRef.current.terminate();
                 setIsGenerating(false);
+                const best = bestRef.current;
+                setLastRun(null);
+                if (best && best.length) {
+                    applyAutoAssignments(best);
+                    setGenerationError(`Stopped early. Kept the best result so far: ${best.length} of ${progress.total} cards placed; the rest are in the deck.`);
+                } else {
+                    setGenerationError('Stopped before a timetable was found. Nothing was changed.');
+                }
             };
 
             const applyAutoAssignments = (assignments) => {
                 if (!assignments) return;
+                const byId = new Map(assignments.map(a => [a.id, a]));
                 const newWorkload = workload.map(w => {
-                    const match = assignments.find(a => a.id === w.id);
+                    const match = byId.get(w.id);
                     if (match) return { ...w, fixedDay: match.d, fixedPeriod: match.p };
                     if (!w.isManualLock) return { ...w, fixedDay: undefined, fixedPeriod: undefined }; 
                     return w; 
@@ -442,6 +653,42 @@ function solveTimetable(input, onProgress) {
                 </div>
             );
 
+            // Grid for marking the periods a teacher can't teach. Auto-Fill never uses them and hand moves are refused.
+            const AvailabilityEditor = () => {
+                const f = faculty.find(x => x.id === availFor);
+                if (!f) return null;
+                const off = f.unavailable || [];
+                const setOff = (keys) => setFaculty(faculty.map(x => x.id === f.id ? { ...x, unavailable: keys } : x));
+                const toggle = (key) => setOff(off.includes(key) ? off.filter(k => k !== key) : [...off, key]);
+                const toggleDay = (d) => {
+                    const keys = PERIODS.map(p => `${d}-${p}`);
+                    const allOff = keys.every(k => off.includes(k));
+                    setOff(allOff ? off.filter(k => !keys.includes(k)) : [...new Set([...off, ...keys])]);
+                };
+                return (
+                    <div className="bg-white p-4 rounded shadow border border-blue-200">
+                        <div className="flex justify-between items-center mb-1">
+                            <h3 className="font-bold">When is {f.name} unavailable?</h3>
+                            <button onClick={()=>setAvailFor(null)} className="text-gray-400 hover:text-gray-700"><Icon name="x" className="w-4 h-4"/></button>
+                        </div>
+                        <p className="text-xs text-gray-500 mb-3">Click a period to mark it unavailable (red). Click a day name to toggle the whole day. Auto-Fill never puts {f.name} there.</p>
+                        <div className="overflow-x-auto"><table className="text-center text-xs border-collapse">
+                            <thead><tr><th className="p-1"></th>{PERIODS.map(p => <th key={p} className="p-1 w-14">P{p}</th>)}</tr></thead>
+                            <tbody>{DAY_NAMES.map((dn, d) => (
+                                <tr key={d}>
+                                    <td className="p-1"><button onClick={()=>toggleDay(d)} className="font-bold hover:underline w-10">{dn}</button></td>
+                                    {PERIODS.map(p => {
+                                        const isOff = off.includes(`${d}-${p}`);
+                                        return <td key={p} className="p-1"><button onClick={()=>toggle(`${d}-${p}`)} className={`w-12 h-8 rounded border ${isOff ? 'bg-red-100 border-red-300 text-red-700 font-bold' : 'bg-green-50 border-green-200 text-green-700'}`}>{isOff ? 'Off' : 'Free'}</button></td>;
+                                    })}
+                                </tr>
+                            ))}</tbody>
+                        </table></div>
+                        {off.length > 0 && <button onClick={()=>setOff([])} className="mt-3 text-xs border px-3 py-1 rounded hover:bg-slate-50">Clear all</button>}
+                    </div>
+                );
+            };
+
             const FacultyTab = () => {
                 const [form, setForm] = useState({ name: '', short: '' });
                 const handleSubmit = () => {
@@ -456,8 +703,23 @@ function solveTimetable(input, onProgress) {
                             <input className="border p-2 rounded w-32" placeholder="Abbr" value={form.short} onChange={e=>setForm({...form, short:e.target.value})} />
                             <button onClick={handleSubmit} className="bg-blue-600 text-white px-4 rounded">Add</button>
                         </div>
+                        <AvailabilityEditor />
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                            {faculty.map(f => (<div key={f.id} className="p-4 rounded shadow border bg-white flex justify-between"><div><div className="font-bold">{f.name}</div><div className="text-xs text-gray-500">Load: {getFacultyLoad(f.id)}</div></div><button onClick={()=>setFaculty(faculty.filter(x=>x.id!==f.id))} className="text-red-500"><Icon name="trash-2" className="w-4 h-4"/></button></div>))}
+                            {faculty.map(f => {
+                                const offCount = (f.unavailable || []).length;
+                                return (
+                                    <div key={f.id} className={`p-4 rounded shadow border bg-white flex justify-between ${availFor === f.id ? 'ring-2 ring-blue-500' : ''}`}>
+                                        <div>
+                                            <div className="font-bold">{f.name}</div>
+                                            <div className="text-xs text-gray-500">Load: {getFacultyLoad(f.id)}</div>
+                                            <button onClick={()=>setAvailFor(availFor === f.id ? null : f.id)} className="mt-2 text-xs text-blue-600 hover:underline flex items-center gap-1">
+                                                <Icon name="clock" className="w-3 h-3"/> {offCount ? `Unavailable: ${offCount} period${offCount > 1 ? 's' : ''}` : 'Set unavailable times'}
+                                            </button>
+                                        </div>
+                                        <button onClick={()=>{ if (availFor === f.id) setAvailFor(null); setFaculty(faculty.filter(x=>x.id!==f.id)); }} className="text-red-500 self-start"><Icon name="trash-2" className="w-4 h-4"/></button>
+                                    </div>
+                                );
+                            })}
                         </div>
                     </div>
                 );
@@ -482,13 +744,15 @@ function solveTimetable(input, onProgress) {
 
             const WorkloadTab = () => {
                 const [selClass, setSelClass] = useState(classes[0]?.id || '');
-                const [form, setForm] = useState({ subId: '', teachId: '', count: 1 });
+                const [form, setForm] = useState({ subId: '', teachId: '', assistId: '', count: 1 });
                 const cw = workload.filter(w => w.classId == selClass);
-                
+
                 const addCards = () => {
-                    if(!selClass || !form.subId || !form.teachId) return;
+                    if(!selClass || !form.subId || !form.teachId) return alert("Choose a class, subject and teacher first.");
+                    if(form.assistId && form.assistId === form.teachId) return alert("The assistant must be a different teacher.");
                     const newCards = [];
-                    for(let i=0; i<form.count; i++) newCards.push({ id: Date.now().toString()+i, classId: selClass, subjectId: form.subId, teacherId: form.teachId, hoursPerWeek: 1 });
+                    const stamp = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+                    for(let i=0; i<form.count; i++) newCards.push({ id: `${stamp}-${i}`, classId: selClass, subjectId: form.subId, teacherId: form.teachId, assistantId: form.assistId || null, hoursPerWeek: 1 });
                     setWorkload([...workload, ...newCards]);
                 };
 
@@ -499,6 +763,7 @@ function solveTimetable(input, onProgress) {
                                 <div><label className="text-xs font-bold">Class</label><select className="border p-2 w-full rounded" value={selClass} onChange={e=>setSelClass(e.target.value)}>{classes.map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></div>
                                 <div><label className="text-xs font-bold">Subject</label><select className="border p-2 w-full rounded" value={form.subId} onChange={e=>setForm({...form, subId:e.target.value})}><option value="">Select</option>{subjects.map(s=><option key={s.id} value={s.id}>{s.name}</option>)}</select></div>
                                 <div><label className="text-xs font-bold">Teacher</label><select className="border p-2 w-full rounded" value={form.teachId} onChange={e=>setForm({...form, teachId:e.target.value})}><option value="">Select</option>{faculty.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></div>
+                                <div><label className="text-xs font-bold">Assistant teacher (optional)</label><select className="border p-2 w-full rounded" value={form.assistId} onChange={e=>setForm({...form, assistId:e.target.value})}><option value="">None</option>{faculty.filter(f=>f.id!==form.teachId).map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></div>
                                 <div><label className="text-xs font-bold">Count</label><input type="number" className="border p-2 w-full rounded" value={form.count} onChange={e=>setForm({...form, count:parseInt(e.target.value)||1})}/></div>
                                 <button onClick={addCards} className="w-full bg-green-600 text-white p-2 rounded font-bold">Add Cards</button>
                             </div>
@@ -510,9 +775,10 @@ function solveTimetable(input, onProgress) {
                                     {cw.map(w => {
                                         const s = subjects.find(x=>x.id==w.subjectId);
                                         const t = faculty.find(x=>x.id==w.teacherId);
+                                        const a = w.assistantId && faculty.find(x=>x.id==w.assistantId);
                                         return (
-                                            <div key={w.id} className={`p-2 rounded border text-xs flex justify-between items-center ${w.fixedDay !== undefined ? 'bg-green-50 border-green-200' : 'bg-white'}`}>
-                                                <div><div className="font-bold">{s?.code}</div><div>{t?.short}</div></div>
+                                            <div key={w.id} className={`p-2 rounded border text-xs flex justify-between items-center ${w.fixedDay !== undefined && w.fixedDay !== null ? 'bg-green-50 border-green-200' : 'bg-white'}`}>
+                                                <div><div className="font-bold">{s?.code}</div><div>{t?.short}{a ? ` + ${a.short}` : ''}</div></div>
                                                 <button onClick={()=>setWorkload(workload.filter(x=>x.id!==w.id))} className="text-red-400 hover:text-red-600"><Icon name="trash-2" className="w-3 h-3"/></button>
                                             </div>
                                         )
@@ -526,23 +792,23 @@ function solveTimetable(input, onProgress) {
 
             const ConstraintsTab = () => {
                 const set = (k, v) => setConstraints(c => ({ ...c, [k]: v }));
-                const num = (k, min, max) => (e) => set(k, Math.min(max, Math.max(min, parseInt(e.target.value) || min)));
                 return (
                     <div className="bg-white p-6 rounded shadow border space-y-5 max-w-xl">
                         <h2 className="font-bold text-lg">Rules for Auto-Fill</h2>
+                        <p className="text-xs text-gray-500">Auto-Fill never double-books a teacher, assistant or class, never uses a blocked class slot or a teacher's unavailable time, and always keeps the rules below. Set teachers' unavailable times on the Faculty tab.</p>
                         <div className="grid grid-cols-2 gap-4">
                             <label className="text-sm">Max periods per teacher per day
-                                <input type="number" min="1" max="5" value={constraints.maxDailyHours} onChange={num('maxDailyHours', 1, 5)} className="border p-2 w-full rounded mt-1"/></label>
+                                <NumField value={constraints.maxDailyHours} min={1} max={5} onCommit={v=>set('maxDailyHours', v)} className="border p-2 w-full rounded mt-1"/></label>
                             <label className="text-sm">Max consecutive periods
-                                <input type="number" min="1" max="5" value={constraints.maxConsecutive} onChange={num('maxConsecutive', 1, 5)} className="border p-2 w-full rounded mt-1"/></label>
+                                <NumField value={constraints.maxConsecutive} min={1} max={5} onCommit={v=>set('maxConsecutive', v)} className="border p-2 w-full rounded mt-1"/></label>
                         </div>
                         <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1" checked={!!constraints.ensureAllDaysEngaged} onChange={e=>set('ensureAllDaysEngaged', e.target.checked)}/>
                             <span>Every teacher with 5 or more periods teaches on every day</span></label>
                         <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-1" checked={constraints.spreadSubjects !== false} onChange={e=>set('spreadSubjects', e.target.checked)}/>
                             <span>Spread each subject evenly across the week (relaxed automatically if impossible)</span></label>
                         <label className="text-sm block">Time limit (seconds)
-                            <input type="number" min="5" max="300" value={constraints.timeLimitSec} onChange={num('timeLimitSec', 5, 300)} className="border p-2 w-40 rounded mt-1 block"/></label>
-                        <p className="text-xs text-gray-500">Cards you place or move by hand are locked and never moved by Auto-Fill. Everything else is re-planned each time. If a complete timetable can't be found in time, the best partial result is kept and the rest stay in the deck.</p>
+                            <NumField value={constraints.timeLimitSec} min={5} max={300} onCommit={v=>set('timeLimitSec', v)} className="border p-2 w-40 rounded mt-1 block"/></label>
+                        <p className="text-xs text-gray-500">Cards you place or move by hand are locked and never moved by Auto-Fill. Everything else is re-planned each time. If a complete timetable can't be found in time, the best partial result is kept (it still obeys every rule) and the rest stay in the deck.</p>
                         <button onClick={()=>setConstraints(DEFAULT_CONSTRAINTS)} className="text-xs border px-3 py-1 rounded hover:bg-slate-50">Reset to defaults</button>
                     </div>
                 );
@@ -550,32 +816,40 @@ function solveTimetable(input, onProgress) {
 
             const ResultsTab = () => {
                 const [selectedSlot, setSelectedSlot] = useState(null);
+                const [showAllIssues, setShowAllIssues] = useState(false);
+
+                const input = engineInput(workload);
+                const check = ENGINE.validateTimetable(input);
+                const issueByCard = new Map();
+                check.issues.forEach(i => i.cardIds.forEach(id => { if (!issueByCard.has(id)) issueByCard.set(id, i.msg); }));
+                const moving = movingCard ? workload.find(w => w.id === movingCard) : null;
+
+                const nameOf = (list, id) => list.find(x => x.id == id);
+                const cardLabel = (w) => {
+                    const t = nameOf(faculty, w.teacherId), a = w.assistantId && nameOf(faculty, w.assistantId);
+                    return `${t?.short || '?'}${a ? ' + ' + a.short : ''}`;
+                };
+
+                // Place a card in a slot, refusing anything that would cause a clash. Returns true if it was placed.
+                const moveCardTo = (cardId, clsId, day, period) => {
+                    const card = workload.find(w => w.id === cardId);
+                    if (!card) return false;
+                    if (card.classId !== clsId) { alert(`This card belongs to ${nameOf(classes, card.classId)?.name}. Pick a slot in that class's timetable.`); return false; }
+                    if (card.fixedDay == day && card.fixedPeriod == period) return true;
+                    const { hard, rules } = ENGINE.placementProblems(input, cardId, day, period);
+                    if (hard.length) { alert("This card can't go here:\n\n• " + hard.join("\n• ")); return false; }
+                    if (rules.length && !confirm("Placing it here breaks a rule:\n\n• " + rules.join("\n• ") + "\n\nPlace it anyway?")) return false;
+                    setWorkload(workload.map(w => {
+                        if (w.id === cardId) return { ...w, fixedDay: day, fixedPeriod: period, isManualLock: true };
+                        if (w.classId === clsId && w.fixedDay == day && w.fixedPeriod == period) return { ...w, fixedDay: undefined, fixedPeriod: undefined, isManualLock: false };
+                        return w;
+                    }));
+                    return true;
+                };
 
                 const handleGridClick = (clsId, day, period) => {
                     if (movingCard) {
-                        const cls = classes.find(c => c.id === clsId);
-                        if (cls.unavailable.includes(`${day}-${period}`)) { alert("Slot blocked!"); return; }
-                        
-                        const card = workload.find(w => w.id === movingCard);
-                        const conflict = workload.find(w => w.fixedDay == day && w.fixedPeriod == period && w.teacherId === card.teacherId && w.id !== card.id);
-                        if(conflict) {
-                            if(!confirm("Teacher conflict! Swap?")) return;
-                            const updated = workload.map(w => {
-                                if(w.id === conflict.id) return { ...w, fixedDay: undefined, fixedPeriod: undefined };
-                                if(w.id === card.id) return { ...w, fixedDay: day, fixedPeriod: period, isManualLock: true };
-                                return w;
-                            });
-                            setWorkload(updated);
-                        } else {
-                            const existing = workload.find(w => w.classId === clsId && w.fixedDay == day && w.fixedPeriod == period);
-                            const updated = workload.map(w => {
-                                if(existing && w.id === existing.id) return { ...w, fixedDay: undefined, fixedPeriod: undefined };
-                                if(w.id === card.id) return { ...w, fixedDay: day, fixedPeriod: period, isManualLock: true };
-                                return w;
-                            });
-                            setWorkload(updated);
-                        }
-                        setMovingCard(null); 
+                        if (moveCardTo(movingCard, clsId, day, period)) setMovingCard(null);
                     } else {
                         setSelectedSlot({ clsId, day, period });
                     }
@@ -589,9 +863,7 @@ function solveTimetable(input, onProgress) {
                 const handleAllocation = (type, payload) => {
                     const { clsId, day, period } = selectedSlot;
                     if (type === 'PLACE') {
-                        const updated = workload.map(w => w.id === payload.id ? { ...w, fixedDay: day, fixedPeriod: period, isManualLock: true } : w);
-                        setWorkload(updated);
-                        setSelectedSlot(null);
+                        if (moveCardTo(payload.id, clsId, day, period)) setSelectedSlot(null);
                     }
                     else if (type === 'TO_DECK') {
                         const updated = workload.map(w => w.id === payload ? { ...w, fixedDay: undefined, fixedPeriod: undefined, isManualLock: false } : w);
@@ -615,24 +887,28 @@ function solveTimetable(input, onProgress) {
                     const { clsId, day, period } = selectedSlot;
                     const cls = classes.find(c => c.id === clsId);
                     const isBlocked = cls.unavailable.includes(`${day}-${period}`);
-                    
+
                     const current = workload.find(w => w.classId === clsId && w.fixedDay == day && w.fixedPeriod == period);
-                    const deck = workload.filter(w => w.classId === clsId && w.fixedDay === undefined);
+                    const deck = workload.filter(w => w.classId === clsId && (w.fixedDay === undefined || w.fixedDay === null))
+                        .map(w => ({ w, pp: ENGINE.placementProblems(input, w.id, day, period) }))
+                        .sort((a, b) => (a.pp.hard.length - b.pp.hard.length) || (a.pp.rules.length - b.pp.rules.length));
 
                     return (
                         <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4" onClick={()=>setSelectedSlot(null)}>
                             <div className="bg-white rounded-xl shadow-2xl w-full max-w-sm overflow-hidden" onClick={e=>e.stopPropagation()}>
                                 <div className="bg-slate-50 p-4 border-b">
-                                    <h3 className="font-bold text-lg">{cls.name} <span className="text-sm font-normal text-gray-500">({day+1}-{period})</span></h3>
+                                    <h3 className="font-bold text-lg">{cls.name} <span className="text-sm font-normal text-gray-500">({DAY_NAMES[day]} P{period})</span></h3>
                                 </div>
                                 <div className="p-4 space-y-4 max-h-[60vh] overflow-y-auto">
-                                    {isBlocked ? 
+                                    {isBlocked ?
                                         <button onClick={()=>handleAllocation('BLOCK')} className="w-full bg-red-100 text-red-700 py-3 rounded font-bold">Unblock Slot</button> :
                                         current ? (
                                             <div className="space-y-2">
-                                                <div className="p-3 border rounded bg-blue-50 border-blue-200">
-                                                    <div className="font-bold">{subjects.find(s=>s.id==current.subjectId)?.name}</div>
-                                                    <div className="text-xs text-gray-600">{faculty.find(f=>f.id==current.teacherId)?.name}</div>
+                                                <div className={`p-3 border rounded ${issueByCard.has(current.id) ? 'bg-red-50 border-red-300' : 'bg-blue-50 border-blue-200'}`}>
+                                                    <div className="font-bold">{nameOf(subjects, current.subjectId)?.name}</div>
+                                                    <div className="text-xs text-gray-600">{nameOf(faculty, current.teacherId)?.name}{current.assistantId ? ` + ${nameOf(faculty, current.assistantId)?.name}` : ''}</div>
+                                                    {current.isManualLock && <div className="text-[10px] text-blue-700 mt-1">Placed by hand: Auto-Fill won't move it</div>}
+                                                    {issueByCard.has(current.id) && <div className="text-xs text-red-700 mt-1">{issueByCard.get(current.id)}</div>}
                                                 </div>
                                                 <div className="grid grid-cols-2 gap-2">
                                                     <button onClick={()=>startMove(current.id)} className="bg-blue-600 text-white py-2 rounded text-xs font-bold">Move...</button>
@@ -646,15 +922,22 @@ function solveTimetable(input, onProgress) {
 
                                     {!isBlocked && (
                                         <div className="pt-4 border-t">
-                                            <div className="text-xs font-bold text-gray-400 uppercase mb-2">Pick from Deck</div>
+                                            <div className="text-xs font-bold text-gray-400 uppercase mb-2">{current ? 'Swap with a card from the deck' : 'Pick from Deck'}</div>
                                             <div className="space-y-1">
-                                                {deck.map(w => {
-                                                    const s = subjects.find(x=>x.id==w.subjectId);
-                                                    const t = faculty.find(f=>f.id==w.teacherId);
+                                                {deck.map(({ w, pp }) => {
+                                                    const s = nameOf(subjects, w.subjectId);
+                                                    const blockedReason = pp.hard[0];
+                                                    const ruleNote = pp.rules[0];
                                                     return (
-                                                        <button key={w.id} onClick={()=>handleAllocation('PLACE', w)} className="w-full text-left p-2 rounded hover:bg-green-50 border border-transparent hover:border-green-200 flex justify-between items-center group">
-                                                            <div><div className="font-bold text-sm">{s?.code}</div><div className="text-xs text-gray-500">{t?.short}</div></div>
-                                                            <div className="text-green-600 opacity-0 group-hover:opacity-100 font-bold text-xs">Place</div>
+                                                        <button key={w.id} disabled={!!blockedReason} onClick={()=>handleAllocation('PLACE', w)}
+                                                            className={`w-full text-left p-2 rounded border flex justify-between items-center gap-2 group ${blockedReason ? 'opacity-50 cursor-not-allowed border-transparent' : 'hover:bg-green-50 border-transparent hover:border-green-200'}`}>
+                                                            <div>
+                                                                <div className="font-bold text-sm">{s?.code}</div>
+                                                                <div className="text-xs text-gray-500">{cardLabel(w)}</div>
+                                                                {blockedReason && <div className="text-[10px] text-red-600">{blockedReason}</div>}
+                                                                {!blockedReason && ruleNote && <div className="text-[10px] text-amber-700">{ruleNote}</div>}
+                                                            </div>
+                                                            {!blockedReason && <div className="text-green-600 opacity-0 group-hover:opacity-100 font-bold text-xs">Place</div>}
                                                         </button>
                                                     )
                                                 })}
@@ -668,47 +951,82 @@ function solveTimetable(input, onProgress) {
                     );
                 };
 
+                const CheckPanel = () => {
+                    const left = check.total - check.placed;
+                    if (check.ok && check.complete) return (
+                        <div className="bg-green-50 border-l-4 border-green-500 text-green-800 p-3 rounded text-sm flex items-center gap-2">
+                            <Icon name="circle-check" className="w-4 h-4 shrink-0"/>
+                            <span><b>Timetable check passed.</b> All {check.total} cards placed, no clashes, and every rule is met.</span>
+                        </div>
+                    );
+                    if (check.ok) return (
+                        <div className="bg-blue-50 border-l-4 border-blue-500 text-blue-800 p-3 rounded text-sm flex items-center gap-2">
+                            <Icon name="circle-check" className="w-4 h-4 shrink-0"/>
+                            <span><b>No clashes or rule breaks so far.</b> {check.placed} of {check.total} cards placed; {left} still in the deck.</span>
+                        </div>
+                    );
+                    const shown = showAllIssues ? check.issues : check.issues.slice(0, 8);
+                    return (
+                        <div className="bg-red-50 border-l-4 border-red-500 text-red-800 p-3 rounded text-sm">
+                            <div className="flex items-center gap-2 font-bold"><Icon name="triangle-alert" className="w-4 h-4 shrink-0"/> {check.issues.length} problem{check.issues.length > 1 ? 's' : ''} in this timetable{left ? ` (${left} card${left > 1 ? 's' : ''} still in the deck)` : ''}</div>
+                            <ul className="list-disc ml-6 mt-1 space-y-0.5">{shown.map((i, k) => <li key={k}>{i.msg}</li>)}</ul>
+                            {check.issues.length > 8 && <button onClick={()=>setShowAllIssues(!showAllIssues)} className="text-xs underline mt-1">{showAllIssues ? 'Show fewer' : `Show all ${check.issues.length}`}</button>}
+                            <div className="text-xs mt-2">Lessons involved are outlined in red below. Click Auto-Fill to re-plan, or move them by hand.</div>
+                        </div>
+                    );
+                };
+
                 return (
                     <div className={`space-y-8 ${movingCard ? 'cursor-crosshair' : ''}`}>
                         {selectedSlot && <Modal />}
-                        {movingCard && <div className="fixed top-20 left-1/2 -translate-x-1/2 bg-blue-600 text-white px-6 py-2 rounded-full shadow-xl z-50 animate-pulse font-bold flex items-center gap-2"><Icon name="move" className="w-4 h-4"/> Select destination slot... <button onClick={()=>setMovingCard(null)} className="ml-4 text-xs underline">Cancel</button></div>}
-                        
-                        {generationError && <div className="bg-amber-50 border-l-4 border-amber-500 text-amber-800 p-3 rounded text-sm">{generationError}</div>}
-                        {!generationError && lastRun?.success && <div className="bg-green-50 border-l-4 border-green-500 text-green-800 p-3 rounded text-sm">All {lastRun.total} cards placed{lastRun.relaxedSpread ? ' (some subjects appear more than once on a day — no evenly spread timetable exists with these settings)' : ''}.</div>}
+                        {moving && <div className="fixed top-20 left-1/2 -translate-x-1/2 bg-blue-600 text-white px-6 py-2 rounded-full shadow-xl z-50 font-bold flex items-center gap-2 text-sm"><Icon name="move" className="w-4 h-4"/> Pick a green slot in {nameOf(classes, moving.classId)?.name} for {nameOf(subjects, moving.subjectId)?.code} <button onClick={()=>setMovingCard(null)} className="ml-4 text-xs underline">Cancel</button></div>}
+
+                        <div className="space-y-2">
+                            <CheckPanel />
+                            {generationError && <div className="bg-amber-50 border-l-4 border-amber-500 text-amber-800 p-3 rounded text-sm">{generationError}</div>}
+                            {!generationError && lastRun?.success && lastRun.relaxedSpread && <div className="bg-amber-50 border-l-4 border-amber-400 text-amber-800 p-3 rounded text-sm">Some subjects appear more than once on a day: no evenly spread timetable exists with these settings.</div>}
+                        </div>
                         <div className="flex justify-end sticky top-16 z-20"><button onClick={handleGenerate} className="bg-blue-600 text-white px-4 py-2 rounded shadow flex gap-2 items-center hover:bg-blue-700"><Icon name="play" className="w-4 h-4"/> Auto-Fill</button></div>
-                        
+
                         {classes.map(cls => {
-                            const unplaced = workload.filter(w => w.classId === cls.id && w.fixedDay === undefined);
+                            const unplaced = workload.filter(w => w.classId === cls.id && (w.fixedDay === undefined || w.fixedDay === null));
+                            const isTarget = moving && moving.classId === cls.id;
                             return (
-                                <div key={cls.id} className="bg-white rounded shadow border overflow-hidden">
+                                <div key={cls.id} className={`bg-white rounded shadow border overflow-hidden ${isTarget ? 'ring-2 ring-blue-500' : ''}`}>
                                     <div className="bg-gray-100 p-3 font-bold border-b flex justify-between items-center">
                                         <span>{cls.name}</span>
                                         <span className={`text-xs px-2 py-1 rounded ${unplaced.length > 0 ? 'bg-orange-100 text-orange-700' : 'bg-green-100 text-green-700'}`}>{unplaced.length} left</span>
                                     </div>
                                     <div className="overflow-x-auto"><table className="w-full text-center text-sm border-collapse table-fixed">
-                                        <thead><tr><th className="border p-2 w-16 bg-slate-50"></th>{[1,2,3,4,5].map(p=><th key={p} className="border p-2 bg-slate-50">P{p}</th>)}</tr></thead>
-                                        <tbody>{["M","T","W","T","F"].map((d,i)=><tr key={i}><td className="border p-2 font-bold bg-slate-50">{d}</td>{[1,2,3,4,5].map(p=>{
+                                        <thead><tr><th className="border p-2 w-16 bg-slate-50"></th>{PERIODS.map(p=><th key={p} className="border p-2 bg-slate-50">P{p}</th>)}</tr></thead>
+                                        <tbody>{DAY_NAMES.map((d,i)=><tr key={i}><td className="border p-2 font-bold bg-slate-50">{d}</td>{PERIODS.map(p=>{
                                             const isBlocked = cls.unavailable.includes(`${i}-${p}`);
                                             const card = workload.find(w => w.classId === cls.id && w.fixedDay == i && w.fixedPeriod == p);
                                             let content = null;
                                             let style = "hover:bg-slate-50";
+                                            let title = undefined;
                                             if(isBlocked) { content = "❌"; style = "bg-red-50"; }
                                             else if(card) {
-                                                const s = subjects.find(x=>x.id==card.subjectId);
-                                                const t = faculty.find(f=>f.id==card.teacherId);
-                                                content = <div><div className="font-bold">{s?.code}</div><div className="text-[10px] text-gray-500">{t?.short}</div></div>;
+                                                const s = nameOf(subjects, card.subjectId);
+                                                content = <div><div className="font-bold">{s?.code}{card.isManualLock ? ' 📌' : ''}</div><div className="text-[10px] text-gray-500">{cardLabel(card)}</div></div>;
                                                 style = "bg-blue-50 border-blue-200 hover:bg-blue-100";
+                                                if (issueByCard.has(card.id)) { style = "bg-red-100 outline outline-2 -outline-offset-2 outline-red-500 hover:bg-red-200"; title = issueByCard.get(card.id); }
                                             }
-                                            return <td key={p} onClick={()=>handleGridClick(cls.id, i, p)} className={`border p-1 h-16 transition-colors cursor-pointer ${style}`}>{content}</td>
+                                            if (isTarget && !isBlocked && card?.id !== moving.id) {
+                                                const pp = ENGINE.placementProblems(input, moving.id, i, p);
+                                                if (pp.hard.length) { style += " opacity-40"; title = pp.hard.join(' '); }
+                                                else if (pp.rules.length) { style = (card ? style : "") + " bg-amber-50 outline outline-2 -outline-offset-2 outline-amber-400"; title = pp.rules.join(' '); }
+                                                else { style = (card ? style : "") + " bg-green-50 outline outline-2 -outline-offset-2 outline-green-500"; }
+                                            }
+                                            return <td key={p} title={title} onClick={()=>handleGridClick(cls.id, i, p)} className={`border p-1 h-16 transition-colors cursor-pointer ${style}`}>{content}</td>
                                         })}</tr>)}</tbody>
                                     </table></div>
                                     <div className="bg-slate-50 p-3 border-t">
                                         <div className="text-xs font-bold text-slate-400 uppercase mb-2">Unplaced Deck (Click to Place)</div>
                                         <div className="flex flex-wrap gap-2">
                                             {unplaced.map(w => {
-                                                const s = subjects.find(x=>x.id==w.subjectId);
-                                                const t = faculty.find(x=>x.id==w.teacherId);
-                                                return <button key={w.id} onClick={(e)=>{e.stopPropagation(); startMove(w.id)}} className="bg-white border border-slate-300 text-slate-600 px-2 py-1 rounded text-xs shadow-sm hover:border-blue-500 hover:text-blue-600"><strong>{s?.code}</strong> ({t?.short})</button>
+                                                const s = nameOf(subjects, w.subjectId);
+                                                return <button key={w.id} onClick={(e)=>{e.stopPropagation(); startMove(w.id)}} className={`bg-white border px-2 py-1 rounded text-xs shadow-sm hover:border-blue-500 hover:text-blue-600 ${movingCard === w.id ? 'border-blue-600 text-blue-700 ring-2 ring-blue-300' : 'border-slate-300 text-slate-600'}`}><strong>{s?.code}</strong> ({cardLabel(w)})</button>
                                             })}
                                             {unplaced.length === 0 && <span className="text-green-600 text-xs font-bold">Empty</span>}
                                         </div>
@@ -716,6 +1034,7 @@ function solveTimetable(input, onProgress) {
                                 </div>
                             )
                         })}
+                        <p className="text-xs text-gray-400">📌 = placed by hand (Auto-Fill keeps it where it is). Hover over a red lesson to see what's wrong.</p>
                     </div>
                 );
             };
@@ -723,7 +1042,7 @@ function solveTimetable(input, onProgress) {
             return (
                 <div className="min-h-screen pb-20">
                     <div className="bg-white border-b sticky top-0 z-10 px-4 h-16 flex items-center justify-between shadow-sm">
-                        <h1 className="font-bold text-xl flex items-center gap-2"><Icon name="calendar" /> Timetable Architect V5.0</h1>
+                        <h1 className="font-bold text-xl flex items-center gap-2"><Icon name="calendar" /> Timetable Architect V5.1</h1>
                         <div className="flex gap-4 items-center">
                             <span className={`text-xs font-bold text-green-600 transition-opacity ${saveStatus?'opacity-100':'opacity-0'}`}>Saved</span>
                             <div className="relative overflow-hidden"><button className="text-xs bg-slate-100 px-3 py-1 rounded hover:bg-slate-200 border flex gap-1 items-center"><Icon name="upload" className="w-3 h-3"/> Import XML</button><input type="file" ref={fileInputRef} onChange={handleFileUpload} className="absolute inset-0 opacity-0 cursor-pointer" accept=".xml"/></div>
